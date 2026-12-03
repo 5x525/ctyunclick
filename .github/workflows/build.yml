@@ -1,4 +1,4 @@
-name: Build ctyunclick v3.0 unified exe
+name: Build ctyunclick v3.1 unified exe
 
 # 云编译：push / PR / 手动触发，在 windows-latest 上用系统自带的
 # .NET Framework 4 csc.exe 编译 ClickKeepAlive.exe 并上传 artifact。
@@ -64,14 +64,14 @@ jobs:
             'install-guest-keepalive.ps1', 'uninstall-guest-keepalive.ps1'
           )
           foreach ($f in $pack) { Copy-Item $f build\ -Force }
-          Compress-Archive -Path build\* -DestinationPath build\ctyunclick-v3.0.zip -Force
+          Compress-Archive -Path build\* -DestinationPath build\ctyunclick-v3.1.zip -Force
           Get-ChildItem build | Select-Object Name, Length
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ctyunclick-v3.0
+          name: ctyunclick-v3.1
           path: |
             build/ClickKeepAlive.exe
-            build/ctyunclick-v3.0.zip
+            build/ctyunclick-v3.1.zip
           if-no-files-found: error

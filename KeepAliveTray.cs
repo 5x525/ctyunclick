@@ -1,23 +1,29 @@
 // ============================================================================
-// ctyunkeep v2.1 — TeleAgent 星辰超级智能体：本地保活 + 云端实例保活 + 手动登录 + 每日积分
+// ctyunclick v3.1 — TeleAgent 星辰超级智能体：本地保活 + 云端实例保活 + 手动登录 + 每日积分
 // ----------------------------------------------------------------------------
 // 基于 v1.1/v1.2 的托盘保活程序扩展而来，保持"单文件、静默托盘"的设计。
-// 编译（与原仓库一致的 Windows 自带 csc，C# 5 语法）：
-//   csc /nologo /target:winexe /out:KeepAlive.exe ^
-//       /reference:System.Windows.Forms.dll /reference:System.Drawing.dll ^
-//       /reference:System.Numerics.dll ^
-//       KeepAliveTray.cs
-// 登录方式：前台窗口手动登录（参考 CtyunHelper 的"验证码展示给用户手动输入"思路）——
+// 编译（与原仓库一致的 Windows 自带 csc，C# 5 语法，见 README 第六章）：
+//   csc /nologo /target:winexe /out:ClickKeepAlive.exe /main:UnifiedMain ^
+//       /reference:System.dll /reference:System.Windows.Forms.dll ^
+//       /reference:System.Drawing.dll /reference:System.Numerics.dll ^
+//       /reference:System.Core.dll ^
+//       UnifiedMain.cs KeepAliveTray.cs ClickKeepAlive.cs
+// 登录方式：前台窗口手动登录（参考 CtyunHelper 的"验证码展示给用户"思路）——
 //   账号密码不再从任何文件读取，全部在托盘菜单「手动登录」窗口里填写；
-//   滑块验证码图显示在窗口里由用户点击缺口位置，程序据此完成校验并登录。
+//   滑块验证码（背景图 + 拼图块）显示在窗口里，用户拖动滑动条/直接在图上拖动拼图块
+//   对准缺口后，程序把像素偏移提交给服务端完成校验并登录。
 //   accounts.txt 仅记录已登录过的账号名（不含密码）；token 缓存用于免重复登录。
 // 风险：涉及第三方平台私有接口，随时可能变更；请仅用于自己的账号。
+// ============================================================================
+
 // ============================================================================
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -48,7 +54,7 @@ internal static class KeepAliveTray
     private const int PULSE_BASE_MS = 100000;
     private const int PULSE_JITTER_MS = 19000;
     private const long MAX_LOG_BYTES = 512 * 1024;
-    private const string APP_VERSION = "3.0";   // 统一版：托盘登录/积分 + Click 三通道协议级保活
+    private const string APP_VERSION = "3.1";   // 3.1：修复滑块不可拖动/对不准，登录链路全异步
 
     // ---------------- 新增：平台接口常量 ----------------
     private const string AUTH_API = "https://www.teleai.com.cn/teleai-api";
@@ -71,6 +77,9 @@ internal static class KeepAliveTray
     private static readonly Random intervalRandom = new Random();   // UI 线程：本地保活间隔
     private static readonly Random workerRandom = new Random();     // 后台线程：云端间隔 + 积分随机时刻
     private static NotifyIcon trayIcon;
+    private static Mutex instanceMutex;      // 必须由静态字段持有，否则会被 GC 回收导致互斥体失效
+    private static int uiThreadId;
+    private static readonly object workerRandomLock = new object();
     private static System.Windows.Forms.Timer pulseTimer;
     private static string logFile;
     private static string exeDir;
@@ -130,24 +139,27 @@ internal static class KeepAliveTray
 
         bool createdNew;
         string mutexName = @"Global\KeepAliveTray_SingleInstance";
-        Mutex mutex = new Mutex(false, mutexName, out createdNew);
+        instanceMutex = new Mutex(false, mutexName, out createdNew);
         if (!createdNew)
         {
             // 已有旧实例占用：结束它（尤其旧版带 bug 的进程），再抢占 Mutex，保证新版能启动
             WriteLog(Stamp() + " old instance detected, terminating it before startup");
             try
             {
-                foreach (Process old in Process.GetProcessesByName("KeepAlive"))
+                foreach (string procName in new string[] { "ClickKeepAlive", "KeepAlive" })
                 {
-                    if (old.Id == Process.GetCurrentProcess().Id) continue;
-                    try { old.Kill(); old.WaitForExit(3000); }
-                    catch (Exception) { }
+                    foreach (Process old in Process.GetProcessesByName(procName))
+                    {
+                        if (old.Id == Process.GetCurrentProcess().Id) continue;
+                        try { old.Kill(); old.WaitForExit(3000); }
+                        catch (Exception) { }
+                    }
                 }
             }
             catch (Exception) { }
             try
             {
-                createdNew = mutex.WaitOne(3000, false);
+                createdNew = instanceMutex.WaitOne(3000, false);
             }
             catch (Exception) { }
             if (!createdNew)
@@ -156,7 +168,7 @@ internal static class KeepAliveTray
                 return;
             }
         }
-        GC.KeepAlive(mutex);
+        GC.KeepAlive(instanceMutex);
 
         try
         {
@@ -173,6 +185,7 @@ internal static class KeepAliveTray
         WriteLog(Stamp() + " ctyunkeep v" + APP_VERSION + " starting, accounts=" + sessions.Count.ToString());
         foreach (Session s in SessionSnapshot()) LoadCachedToken(s);
 
+        uiThreadId = Thread.CurrentThread.ManagedThreadId;
         uiAnchor = new Form();  // 不显示，仅作为 UI 线程 Invoke 锚点
         uiAnchor.CreateControl();
 
@@ -311,8 +324,20 @@ internal static class KeepAliveTray
     // 云端保活间隔：300 ± 25 秒
     private static int NextCloudInterval()
     {
-        return workerRandom.Next(CLOUD_REFRESH_SEC - CLOUD_REFRESH_JITTER_SEC,
-                                 CLOUD_REFRESH_SEC + CLOUD_REFRESH_JITTER_SEC + 1);
+        // Random 不是线程安全的，后台循环与手动“立即领取”可能并发取随机数
+        lock (workerRandomLock)
+        {
+            return workerRandom.Next(CLOUD_REFRESH_SEC - CLOUD_REFRESH_JITTER_SEC,
+                                     CLOUD_REFRESH_SEC + CLOUD_REFRESH_JITTER_SEC + 1);
+        }
+    }
+
+    private static int NextClaimMinute()
+    {
+        lock (workerRandomLock)
+        {
+            return workerRandom.Next(CLAIM_HOUR_START * 60, CLAIM_HOUR_END * 60);
+        }
     }
 
     private static void CloudRoundAll()
@@ -330,9 +355,30 @@ internal static class KeepAliveTray
         try
         {
             if (trayIcon == null) return;
-            int ok = 0;
-            foreach (Session s in SessionSnapshot()) if (!string.IsNullOrEmpty(s.Token)) ok++;
-            trayIcon.Text = "保活运行中 v" + APP_VERSION + "（云端 " + ok + "/" + sessions.Count + " 在线）";
+            // NotifyIcon 属于 UI 线程，后台 Worker 直接改 Text 在部分系统上会卡顿/异常
+            if (uiAnchor != null && uiAnchor.IsHandleCreated
+                && Thread.CurrentThread.ManagedThreadId != uiThreadId)
+            {
+                uiAnchor.BeginInvoke(new MethodInvoker(UpdateTrayTextCore));
+                return;
+            }
+            UpdateTrayTextCore();
+        }
+        catch (Exception) { }
+    }
+
+    private static void UpdateTrayTextCore()
+    {
+        try
+        {
+            if (trayIcon == null) return;
+            int total = 0, ok = 0;
+            foreach (Session s in SessionSnapshot())
+            {
+                total++;
+                if (!string.IsNullOrEmpty(s.Token)) ok++;
+            }
+            trayIcon.Text = "保活运行中 v" + APP_VERSION + "（云端 " + ok + "/" + total + " 在线）";
         }
         catch (Exception) { }
     }
@@ -545,92 +591,11 @@ internal static class KeepAliveTray
         return h;
     }
 
-    private static object SolveCaptcha()
-    {
-        for (int i = 0; i < 6; i++)
-        {
-            if (i > 0) Thread.Sleep(2000);
-            HttpResult r = Req(AUTH_API + "/upms/public/captcha/get", "POST",
-                "{\"captchaType\":\"blockPuzzle\"}", JsonPostHeaders(), new CookieContainer(), true, 20000);
-            object obj = Json.Parse(r.Body);
-            object d = DictObj(obj, "repData");
-            string origB64 = DictStr(d, "originalImageBase64");
-            string secretKey = DictStr(d, "secretKey");
-            string token = DictStr(d, "token");
-            if (string.IsNullOrEmpty(origB64) || string.IsNullOrEmpty(secretKey))
-                throw new Exception("验证码图获取失败");
-
-            int x;
-            try { x = SolveOffset(Convert.FromBase64String(origB64)); }
-            catch (Exception) { WriteLog(Stamp() + " slider image solve failed, retry " + (i + 1)); continue; }
-
-            string pointJson = "{\"x\":" + x.ToString(CultureInfo.InvariantCulture) + ",\"y\":5}";
-            string encPoint = AesEcbString(secretKey, pointJson);
-            string checkBody = "{\"captchaType\":\"blockPuzzle\",\"pointJson\":" + Json.Quote(encPoint)
-                             + ",\"token\":" + Json.Quote(token) + "}";
-            HttpResult chk = Req(AUTH_API + "/upms/public/captcha/check", "POST", checkBody,
-                JsonPostHeaders(), new CookieContainer(), true, 20000);
-            object chkObj = Json.Parse(chk.Body);
-            if (DictStr(chkObj, "repCode") == "0000")
-            {
-                string verification = AesEcbString(secretKey, token + "---" + pointJson);
-                object res = new Dictionary<string, object>();
-                ((Dictionary<string, object>)res)["captchaVerification"] = verification;
-                WriteLog(Stamp() + " slider passed (x=" + x.ToString() + ", try " + (i + 1) + ")");
-                return res;
-            }
-            WriteLog(Stamp() + " slider check failed, retry " + (i + 1));
-        }
-        throw new Exception("滑块连续 6 次未通过");
-    }
-
-    // 在原始图中找白色描边的拼图缺口，返回拖拽距离（缺口左上角 x - 2）
-    private static int SolveOffset(byte[] pngBytes)
-    {
-        using (MemoryStream ms = new MemoryStream(pngBytes))
-        using (Bitmap bmp = new Bitmap(ms))
-        {
-            int w = bmp.Width, h = bmp.Height;
-            bool[,] seen = new bool[w, h];
-            int best = -1, bestN = 0;
-            int[] dx = { -1, 0, 1, -1, 1, -1, 0, 1 };
-            int[] dy = { -1, -1, -1, 0, 0, 1, 1, 1 };
-            for (int y = 0; y < h; y++)
-            {
-                for (int x = 0; x < w; x++)
-                {
-                    if (seen[x, y] || !IsWhite(bmp.GetPixel(x, y))) continue;
-                    Queue<int> qx = new Queue<int>(), qy = new Queue<int>();
-                    qx.Enqueue(x); qy.Enqueue(y); seen[x, y] = true;
-                    int n = 0, minX = x;
-                    while (qx.Count > 0)
-                    {
-                        int cx = qx.Dequeue(), cy = qy.Dequeue();
-                        n++;
-                        if (cx < minX) minX = cx;
-                        for (int k = 0; k < 8; k++)
-                        {
-                            int nx = cx + dx[k], ny = cy + dy[k];
-                            if (nx < 0 || ny < 0 || nx >= w || ny >= h || seen[nx, ny]) continue;
-                            if (!IsWhite(bmp.GetPixel(nx, ny))) continue;
-                            seen[nx, ny] = true;
-                            qx.Enqueue(nx); qy.Enqueue(ny);
-                        }
-                    }
-                    if (n > 60 && n > bestN) { bestN = n; best = minX; }
-                }
-            }
-            if (best < 0) throw new Exception("滑块图未识别到缺口");
-            return Math.Max(0, best - 2);
-        }
-    }
-
-    private static bool IsWhite(Color c)
-    {
-        int mn = Math.Min(c.R, Math.Min(c.G, c.B));
-        int mx = Math.Max(c.R, Math.Max(c.G, c.B));
-        return mn > 225 && (mx - mn) < 18;
-    }
+    // 说明：旧版内置的“白色描边连通域”自动识别（SolveCaptcha / SolveOffset / IsWhite）
+    // 会把背景里的白色区域误判成缺口，识别率不稳定；登录改为手动/半自动对位后这段
+    // 代码已经没有调用点，故删除。新的自动对位在 LoginForm 内重新实现：先找白色描边
+    // 连通域、填洞后用拼图块的 alpha 掩码算 IoU（形状匹配），颜色模板匹配在这个接口
+    // 上不可用——缺口内部是被抹掉/压暗的，颜色和拼图块本来就对不上。
 
     // =========================================================================
     // 积分：每日登录积分（100/天）
@@ -645,7 +610,7 @@ internal static class KeepAliveTray
         if (s.ClaimTargetDate != today || s.ClaimTargetMin < 0)
         {
             s.ClaimTargetDate = today;
-            s.ClaimTargetMin = workerRandom.Next(CLAIM_HOUR_START * 60, CLAIM_HOUR_END * 60);
+            s.ClaimTargetMin = NextClaimMinute();
             WriteLog(Stamp() + " [" + Mask(s.User) + "] today's random claim time set to "
                      + (s.ClaimTargetMin / 60).ToString("00") + ":" + (s.ClaimTargetMin % 60).ToString("00")
                      + " Beijing");
@@ -712,33 +677,48 @@ internal static class KeepAliveTray
     }
 
     // =========================================================================
-    // 前台手动登录窗口：账号 + 密码 + 滑块验证码（用户手动点缺口）
-    // 参考 CtyunHelper 的"验证码图片展示给用户手动输入"交互，密码只留内存不落盘。
+    // 前台手动登录窗口：账号 + 密码 + 滑块验证码（v3.1 修复“滑块拖不动”）
+    // -------------------------------------------------------------------------
+    // 本次修复集中在滑块验证码这条链路上：
+    //  1. 旧代码载入图片后立即 captchaImage = null（为省内存），但后续所有判据仍然
+    //     是 captchaImage == null：SetBusy 里 slider.Enabled 恒为 false，点图/拖滑块
+    //     直接 return，登录也永远提示“请先获取验证码”——滑块实际一直处于禁用状态。
+    //     现在统一改用 captchaBmp 作为“验证码已就绪”的唯一标志。
+    //  2. 旧 TrackBar 的 Value 并不等于像素：WinForms 把 0..Maximum 映射到
+    //     “控件宽度 - 滑块宽度”的行程，值被压缩，对齐误差可达十几像素；而服务端
+    //     blockPuzzle 的容差实测约 ±5px（偏移 6px 起就返回 6111 验证失败）。
+    //     现在换成自绘的像素级滑动条（1px 拖动 = 1px 拼图位移），并允许直接在图上拖动。
+    //  3. 拉取验证码、校验、登录全部改为后台线程执行，窗口不再同步假死。
+    //  4. Bitmap 从 MemoryStream 构造后必须保持流打开，旧代码 using 结束后再绘制
+    //     会偶发 GDI+ 错误；改为在 using 内克隆成独立位图。
+    //  5. 提交坐标：x = 拼图块像素位移，y = 5。实测该接口只接受 y≈5（填缺口真实 y
+    //     会 6111），而 x 的容差是 ±5px，所以滑块必须是像素级的。
     // =========================================================================
     private class LoginForm : Form
     {
+        // blockPuzzle 的 y 实测固定为 5（见 README“验证码坐标”一节）
+        private const int CAPTCHA_Y = 5;
+
         private TextBox txtUser, txtPass;
-        private PictureBox picCaptcha;
-        private TrackBar slider;
-        private Label lblStatus, lblCaptchaHint;
-        private Button btnRefresh, btnLogin, btnCancel;
+        private CaptchaView captchaView;
+        private SlideBar slider;
+        private Label lblStatus, lblCaptchaHint, slideHint, note;
+        private Button btnRefresh, btnLogin, btnCancel, btnAuto;
         private string captchaSecret, captchaToken;
-        private byte[] captchaImage;
-        private Bitmap captchaBmp;
-        private Bitmap jigsawBmp;      // 小拼图块（透明 PNG），跟随滑块移动
-        private int jigsawTop = 45;    // 拼图形状在 jigsaw 图内的 y 起点
-        private int clickX = -1;
-        private bool busy;
-        private Session target;
+        private Bitmap captchaBmp, jigsawBmp;
+        private int pieceMinX, pieceVisW;
+        private int clickX;
+        private bool busy, closed, moved;
 
         public LoginForm(Session s)
         {
-            target = s;
             Text = "手动登录 TeleAgent";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
+            // 像素级对齐：不做 DPI 自动缩放，避免控件被放大而图片仍按像素绘制导致错位
+            AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(470, 492);
 
             Label l1 = new Label(); l1.Text = "账号"; l1.Left = 18; l1.Top = 20; l1.Width = 56;
@@ -752,247 +732,1032 @@ internal static class KeepAliveTray
             txtPass.UseSystemPasswordChar = false;
 
             lblStatus = new Label(); lblStatus.Left = 18; lblStatus.Top = 86; lblStatus.Width = 430;
-            lblStatus.Height = 36; lblStatus.Text = "请填写账号密码，然后点击「获取验证码」";
+            lblStatus.Height = 36; lblStatus.Text = "请填写账号密码，然后点击「获取/刷新验证码」";
 
             btnRefresh = new Button(); btnRefresh.Text = "获取/刷新验证码";
-            btnRefresh.Left = 18; btnRefresh.Top = 126; btnRefresh.Width = 130;
+            btnRefresh.Left = 18; btnRefresh.Top = 126; btnRefresh.Width = 130; btnRefresh.Height = 26;
             btnRefresh.Click += new EventHandler(OnRefreshCaptcha);
 
-            lblCaptchaHint = new Label(); lblCaptchaHint.Left = 158; lblCaptchaHint.Top = 130;
-            lblCaptchaHint.Width = 292; lblCaptchaHint.Height = 30;
+            btnAuto = new Button(); btnAuto.Text = "自动对位（辅助）";
+            btnAuto.Left = 152; btnAuto.Top = 126; btnAuto.Width = 112; btnAuto.Height = 26;
+            btnAuto.Enabled = false;
+            btnAuto.Click += new EventHandler(OnAutoAlign);
+
+            lblCaptchaHint = new Label(); lblCaptchaHint.Left = 270; lblCaptchaHint.Top = 126;
+            lblCaptchaHint.Width = 182; lblCaptchaHint.Height = 30;
             lblCaptchaHint.Text = "验证码未加载";
 
-            picCaptcha = new PictureBox(); picCaptcha.Left = 18; picCaptcha.Top = 164;
-            picCaptcha.Width = 434; picCaptcha.Height = 168;
-            picCaptcha.SizeMode = PictureBoxSizeMode.Normal;
-            picCaptcha.BorderStyle = BorderStyle.FixedSingle;
-            picCaptcha.MouseClick += new MouseEventHandler(OnPicClick);
+            // 验证码画布：自绘控件，直接绘制背景图 + 拼图块，支持鼠标拖动
+            captchaView = new CaptchaView(); captchaView.Left = 18; captchaView.Top = 164;
+            captchaView.Width = 434; captchaView.Height = 155;
+            captchaView.PieceChanged += new EventHandler(OnCanvasPieceChanged);
 
-            // 滑动条：拖拽把拼图滑块移到缺口位置；与点击图片两种方式等价
-            Label slideHint = new Label(); slideHint.Left = 18; slideHint.Top = 336; slideHint.Width = 434;
-            slideHint.Height = 20; slideHint.Text = "① 拖动下方滑块，把深色拼图块移到图中白色缺口处（也可直接点缺口）";
-            slider = new TrackBar(); slider.Left = 18; slider.Top = 356; slider.Width = 434;
-            slider.Height = 42; slider.Minimum = 0; slider.Maximum = 434; slider.Value = 0;
-            slider.TickFrequency = 20; slider.Enabled = false;
-            slider.Scroll += new EventHandler(OnSliderScroll);
+            // 滑动条：自绘像素级控件，Value 与图片像素 1:1
+            slideHint = new Label(); slideHint.Left = 18; slideHint.Top = 327; slideHint.Width = 434;
+            slideHint.Height = 20; slideHint.Text = "① 拖动滑块或拖动图上的拼图块，把拼图块对准白色缺口";
+
+            slider = new SlideBar(); slider.Left = 18; slider.Top = 351; slider.Width = 434;
+            slider.Enabled = false;
+            slider.ValueChanged += new EventHandler(OnSliderChanged);
 
             btnLogin = new Button(); btnLogin.Text = "登录";
-            btnLogin.Left = 252; btnLogin.Top = 408; btnLogin.Width = 88;
+            btnLogin.Left = 254; btnLogin.Top = 397; btnLogin.Width = 88; btnLogin.Height = 28;
             btnLogin.Click += new EventHandler(OnLogin);
             btnCancel = new Button(); btnCancel.Text = "取消";
-            btnCancel.Left = 352; btnCancel.Top = 408; btnCancel.Width = 100;
+            btnCancel.Left = 352; btnCancel.Top = 397; btnCancel.Width = 100; btnCancel.Height = 28;
             btnCancel.DialogResult = DialogResult.Cancel;
 
-            Label note = new Label(); note.Left = 18; note.Top = 450; note.Width = 434;
+            note = new Label(); note.Left = 18; note.Top = 435; note.Width = 434;
             note.Height = 30;
             note.Text = "密码只用于本次登录，不写入任何文件。";
 
-            Controls.AddRange(new Control[] { l1, txtUser, l2, txtPass, lblStatus, btnRefresh,
-                                              lblCaptchaHint, picCaptcha, slideHint, slider,
+            Controls.AddRange(new Control[] { l1, txtUser, l2, txtPass, lblStatus, btnRefresh, btnAuto,
+                                              lblCaptchaHint, captchaView, slideHint, slider,
                                               btnLogin, btnCancel, note });
             AcceptButton = btnLogin;
             CancelButton = btnCancel;
+            ApplyLayout(434, 155);
             this.FormClosing += new FormClosingEventHandler(OnFormClosing);
+            // 打开窗口即自动拉一张验证码，省掉“先点一下获取”的步骤
+            this.Shown += new EventHandler(OnFormShown);
+        }
+
+        private void OnFormShown(object sender, EventArgs e)
+        {
+            if (!CaptchaReady && !busy) LoadCaptcha();
+        }
+
+        // 按验证码图片实际尺寸重排界面（图片变宽时窗口跟着变宽，避免右侧被裁掉）
+        private void ApplyLayout(int imgW, int imgH)
+        {
+            if (imgW < 1) imgW = 434;
+            if (imgH < 1) imgH = 155;
+            int contentW = Math.Max(434, imgW);
+            int formW = contentW + 36;
+            int canvasLeft = 18 + Math.Max(0, (contentW - imgW) / 2);
+            int canvasTop = 164;
+            int hintTop = canvasTop + imgH + 8;
+            int sliderTop = hintTop + 24;
+            int btnTop = sliderTop + 42;
+            int noteTop = btnTop + 36;
+            int formH = noteTop + 30 + 10;
+
+            ClientSize = new Size(formW, Math.Max(492, formH));
+            txtUser.Width = formW - 98;
+            lblStatus.Width = formW - 36;
+            lblCaptchaHint.Width = formW - 288;
+
+            captchaView.Left = canvasLeft; captchaView.Top = canvasTop;
+            captchaView.Width = imgW; captchaView.Height = imgH;
+
+            slideHint.Left = 18; slideHint.Top = hintTop; slideHint.Width = formW - 36;
+            // 左移半个拇指宽：让拇指中心与控制内的 value 像素严格对齐图片坐标，
+            // 用户把拇指拖到缺口下方时，拼图块也恰好落在缺口上
+            slider.Left = canvasLeft - SlideBar.ThumbHalfWidth;
+            slider.Top = sliderTop; slider.Width = imgW;
+
+            btnLogin.Left = formW - 216; btnLogin.Top = btnTop;
+            btnCancel.Left = formW - 118; btnCancel.Top = btnTop;
+            note.Left = 18; note.Top = noteTop; note.Width = formW - 36;
         }
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            closed = true;
             // 释放验证码图片资源，避免 GDI+ 句柄泄漏
+            if (captchaView != null) captchaView.ClearImages();
             if (captchaBmp != null) { captchaBmp.Dispose(); captchaBmp = null; }
             if (jigsawBmp != null) { jigsawBmp.Dispose(); jigsawBmp = null; }
-            captchaImage = null;
-            if (picCaptcha.Image != null) { picCaptcha.Image.Dispose(); picCaptcha.Image = null; }
+            captchaSecret = null; captchaToken = null;
         }
+
+        // 统一的“是否已就绪”判据：只看位图，不再看已被释放的字节数组
+        private bool CaptchaReady { get { return captchaBmp != null && !string.IsNullOrEmpty(captchaSecret); } }
 
         private void SetBusy(bool value)
         {
             busy = value;
             btnLogin.Enabled = !value;
             btnRefresh.Enabled = !value;
+            btnAuto.Enabled = (!value) && CaptchaReady;
             txtUser.Enabled = !value;
             txtPass.Enabled = !value;
-            slider.Enabled = (!value) && (captchaImage != null);
+            slider.Enabled = (!value) && CaptchaReady;
+            captchaView.Enabled = (!value) && CaptchaReady;
             Cursor = value ? Cursors.WaitCursor : Cursors.Default;
-            Application.DoEvents();
         }
 
-        private void OnRefreshCaptcha(object sender, EventArgs e)
-        {
-            if (busy) return;
-            SetBusy(true);
-            clickX = -1;
-            lblStatus.Text = "正在获取滑块验证码…";
-            try
-            {
-                HttpResult r = Req(AUTH_API + "/upms/public/captcha/get", "POST",
-                    "{\"captchaType\":\"blockPuzzle\"}", JsonPostHeaders(),
-                    new CookieContainer(), true, 20000);
-                object obj = Json.Parse(r.Body);
-                object d = DictObj(obj, "repData");
-                string b64 = DictStr(d, "originalImageBase64");
-                string jigB64 = DictStr(d, "jigsawImageBase64");
-                captchaSecret = DictStr(d, "secretKey");
-                captchaToken = DictStr(d, "token");
-                if (string.IsNullOrEmpty(b64) || string.IsNullOrEmpty(captchaSecret))
-                    throw new Exception("验证码响应缺少图片或密钥");
-                captchaImage = Convert.FromBase64String(b64);
-                Bitmap newBmp;
-                using (MemoryStream ms = new MemoryStream(captchaImage))
-                {
-                    newBmp = new Bitmap(ms);
-                }
-                captchaImage = null;   // 原始字节不再需要，释放引用
-                if (picCaptcha.Image != null) picCaptcha.Image.Dispose();
-                captchaBmp = newBmp;
-
-                // 小拼图块（透明 PNG）：叠加到背景图上，随滑块移动
-                if (jigsawBmp != null) { jigsawBmp.Dispose(); jigsawBmp = null; }
-                if (!string.IsNullOrEmpty(jigB64))
-                {
-                    try
-                    {
-                        byte[] jb = Convert.FromBase64String(jigB64);
-                        using (MemoryStream jms = new MemoryStream(jb))
-                        {
-                            jigsawBmp = new Bitmap(jms);
-                        }
-                        // 自动检测拼图形状在 jig 图内的 y 起点（跳过全透明行）
-                        jigsawTop = FindJigsawTop(jigsawBmp);
-                    }
-                    catch (Exception) { jigsawBmp = null; }
-                }
-
-                // 图片按原始尺寸显示，滑块范围与图片实际宽度对齐，保证坐标精确
-                picCaptcha.Width = captchaBmp.Width;
-                picCaptcha.Height = captchaBmp.Height;
-                slider.Maximum = captchaBmp.Width;
-                slider.Value = 0;
-                slider.Enabled = true;
-                clickX = 0;
-                DrawMark();   // 初始就把拼图块画在起点
-                lblStatus.Text = "拖动下方滑块，把拼图块对准图中缺口位置，然后点「登录」";
-                lblCaptchaHint.Text = "图片 " + captchaBmp.Width.ToString() + "x" + captchaBmp.Height.ToString() + "，请拖动滑块";
-            }
-            catch (Exception ex)
-            {
-                lblStatus.Text = "验证码获取失败：" + ex.Message;
-                lblCaptchaHint.Text = "加载失败，可重试";
-            }
-            finally { SetBusy(false); }
-        }
-
-        private void OnPicClick(object sender, MouseEventArgs e)
-        {
-            if (captchaImage == null || busy) return;
-            // 点图片与拖滑块等价：把点击位置换算成滑块值并同步
-            int val = Math.Max(0, Math.Min(slider.Maximum, e.X));
-            slider.Value = val;
-            clickX = val;
-            DrawMark();
-            lblStatus.Text = "已记录缺口位置 X=" + clickX.ToString() + "，点「登录」完成验证";
-        }
-
-        private void OnSliderScroll(object sender, EventArgs e)
-        {
-            if (captchaImage == null || busy) return;
-            clickX = slider.Value;
-            DrawMark();
-            lblStatus.Text = "滑块位置 X=" + clickX.ToString() + "，对准缺口后点「登录」";
-        }
-
-        // 从原始图重画：把小拼图块叠加到背景图上并随滑块移动（拼图块带透明通道）
-        private void DrawMark()
-        {
-            if (captchaBmp == null) return;
-            try
-            {
-                Bitmap marked = new Bitmap(captchaBmp.Width, captchaBmp.Height);
-                using (Graphics g = Graphics.FromImage(marked))
-                {
-                    g.DrawImage(captchaBmp, 0, 0);
-                    if (jigsawBmp != null)
-                    {
-                        // 拼图块图宽 47px，形状从 x=0 起、y=jigsawTop 起；按滑块值水平平移
-                        g.DrawImage(jigsawBmp, clickX, 0);
-                    }
-                    else
-                    {
-                        // 拼图块缺失时退化为红色竖线，仍可手动对齐
-                        using (Pen p = new Pen(Color.Red, 2))
-                            g.DrawLine(p, clickX, 0, clickX, marked.Height);
-                    }
-                }
-                if (picCaptcha.Image != null && picCaptcha.Image != captchaBmp) picCaptcha.Image.Dispose();
-                picCaptcha.Image = marked;
-            }
-            catch (Exception ex) { WriteLog(Stamp() + " DrawMark error: " + ex.Message); }
-        }
-
-        // 自动检测拼图形状在 jig 透明图内的 y 起点（第一条有非透明像素的行）
-        private static int FindJigsawTop(Bitmap bmp)
+        private void UiInvoke(MethodInvoker action)
         {
             try
             {
-                for (int y = 0; y < bmp.Height; y++)
-                    for (int x = 0; x < bmp.Width; x++)
-                        if (bmp.GetPixel(x, y).A > 10) return y;
+                if (closed || IsDisposed) return;
+                if (InvokeRequired) BeginInvoke(action);
+                else action();
             }
             catch (Exception) { }
-            return 45;
         }
 
-        private void OnLogin(object sender, EventArgs e)
+        // ---------------- 验证码拉取（后台线程） ----------------
+        private void OnRefreshCaptcha(object sender, EventArgs e)
+        {
+            LoadCaptcha();
+        }
+
+        private void LoadCaptcha()
+        {
+            if (busy || closed) return;
+            SetBusy(true);
+            lblStatus.Text = "正在获取滑块验证码…";
+            lblCaptchaHint.Text = "加载中…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CapData data = null;
+                string err = null;
+                try { data = FetchCaptcha(); }
+                catch (Exception ex) { err = ex.Message; }
+
+                UiInvoke(delegate
+                {
+                    if (closed)
+                    {
+                        if (data != null) data.Dispose();
+                        return;
+                    }
+                    SetBusy(false);
+                    if (data == null)
+                    {
+                        lblStatus.Text = "验证码获取失败：" + err;
+                        lblCaptchaHint.Text = "加载失败，可重试";
+                        return;
+                    }
+                    ApplyCaptcha(data);
+                });
+            });
+        }
+
+        private void ApplyCaptcha(CapData data)
+        {
+            if (captchaBmp != null) { captchaBmp.Dispose(); captchaBmp = null; }
+            if (jigsawBmp != null) { jigsawBmp.Dispose(); jigsawBmp = null; }
+
+            captchaBmp = data.Base;
+            jigsawBmp = data.Piece;
+            data.Base = null;          // 所有权转移给窗口
+            data.Piece = null;
+            captchaSecret = data.Secret;
+            captchaToken = data.Token;
+            pieceMinX = data.PieceMinX;
+            pieceVisW = data.PieceW;
+            clickX = 0;
+            moved = false;
+
+            ApplyLayout(captchaBmp.Width, captchaBmp.Height);
+
+            // 拼图块可移动的最大位移：让拼图块右缘正好贴到图片右缘
+            int maxPiece = Math.Max(0, captchaBmp.Width - pieceVisW - pieceMinX);
+            captchaView.SetImages(captchaBmp, jigsawBmp, pieceMinX, pieceVisW, maxPiece);
+            slider.Maximum = maxPiece;
+            slider.SetValue(0, false);
+            captchaView.SetPiece(0, false);
+
+            lblStatus.Text = "拖动下方滑块或直接拖动图上的拼图块，对准白色缺口后点「登录」";
+            lblCaptchaHint.Text = "图片 " + captchaBmp.Width.ToString()
+                                + "x" + captchaBmp.Height.ToString() + "，拼图块 "
+                                + pieceVisW.ToString() + "px，1px 拖动 = 1px 位移";
+            SetBusy(false);
+            slider.Focus();
+        }
+
+        private static CapData FetchCaptcha()
+        {
+            HttpResult r = Req(AUTH_API + "/upms/public/captcha/get", "POST",
+                "{\"captchaType\":\"blockPuzzle\"}", JsonPostHeaders(),
+                new CookieContainer(), true, 20000);
+            object obj = Json.Parse(r.Body);
+            string code = DictStr(obj, "repCode");
+            object d = DictObj(obj, "repData");
+            string b64 = DictStr(d, "originalImageBase64");
+            string jigB64 = DictStr(d, "jigsawImageBase64");
+            string secret = DictStr(d, "secretKey");
+            string token = DictStr(d, "token");
+            if (code != "0000")
+                throw new Exception("验证码接口返回 " + (code.Length == 0 ? "无 repCode" : code)
+                                    + " " + DictStr(obj, "repMsg"));
+            if (string.IsNullOrEmpty(b64) || string.IsNullOrEmpty(secret))
+                throw new Exception("验证码响应缺少图片或密钥");
+
+            CapData cd = new CapData();
+            cd.Secret = secret;
+            cd.Token = token;
+            cd.Base = DecodeBitmap(b64);
+            if (!string.IsNullOrEmpty(jigB64))
+            {
+                try
+                {
+                    cd.Piece = DecodeBitmap(jigB64);
+                    int mnx, mny, mxx, mxy;
+                    PieceBounds(cd.Piece, out mnx, out mny, out mxx, out mxy);
+                    cd.PieceMinX = mnx;
+                    cd.PieceMinY = mny;
+                    cd.PieceW = Math.Max(1, mxx - mnx + 1);
+                    cd.PieceH = Math.Max(1, mxy - mny + 1);
+                }
+                catch (Exception)
+                {
+                    if (cd.Piece != null) { cd.Piece.Dispose(); cd.Piece = null; }
+                }
+            }
+            return cd;
+        }
+
+        // 从 base64 解码成独立位图：必须在 MemoryStream 打开期间完成克隆，
+        // 否则流释放后再绘制会报“GDI+ 中发生一般性错误”
+        private static Bitmap DecodeBitmap(string b64)
+        {
+            byte[] bytes = Convert.FromBase64String(b64);
+            using (MemoryStream ms = new MemoryStream(bytes))
+            using (Bitmap tmp = new Bitmap(ms))
+            {
+                Bitmap copy = new Bitmap(tmp.Width, tmp.Height, PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(copy))
+                {
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImage(tmp, 0, 0, tmp.Width, tmp.Height);
+                }
+                return copy;
+            }
+        }
+
+        // 用 LockBits 一次性读取透明通道，找拼图块在透明画布中的包围盒
+        private static void PieceBounds(Bitmap bmp, out int minX, out int minY, out int maxX, out int maxY)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            minX = w; minY = h; maxX = -1; maxY = -1;
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (buf[row + x * 4 + 3] <= 10) continue;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+
+            if (maxX < 0)   // 全透明：退化为整张图
+            {
+                minX = 0; minY = 0; maxX = w - 1; maxY = h - 1;
+            }
+        }
+
+        // ---------------- 滑块 / 交互 ----------------
+        private int ClampPiece(int x)
+        {
+            if (x < 0) return 0;
+            if (x > slider.Maximum) return slider.Maximum;
+            return x;
+        }
+
+        private void OnSliderChanged(object sender, EventArgs e)
         {
             if (busy) return;
+            clickX = slider.Value;
+            moved = true;
+            captchaView.SetPiece(clickX, false);
+            lblStatus.Text = "拼图块位置 X=" + clickX.ToString() + "（服务端容差约 ±5px），对准缺口后点「登录」";
+        }
+
+        private void OnCanvasPieceChanged(object sender, EventArgs e)
+        {
+            if (busy) return;
+            clickX = captchaView.PieceX;
+            moved = true;
+            slider.SetValue(clickX, false);
+            lblStatus.Text = "拼图块位置 X=" + clickX.ToString() + "（服务端容差约 ±5px），对准缺口后点「登录」";
+        }
+
+        // ---------------- 自动对位（辅助） ----------------
+        private void OnAutoAlign(object sender, EventArgs e)
+        {
+            if (busy || closed || !CaptchaReady) return;
+
+            SetBusy(true);
+            lblStatus.Text = "正在自动寻找缺口…";
+
+            // 传副本给后台线程：窗口关闭时 UI 线程会释放原图，副本可避免争用
+            Bitmap baseCopy = (Bitmap)captchaBmp.Clone();
+            Bitmap pieceCopy = jigsawBmp == null ? null : (Bitmap)jigsawBmp.Clone();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int res = -1;
+                string err = null;
+                double score = 0;
+                try
+                {
+                    if (pieceCopy != null) res = FindGapOffset(baseCopy, pieceCopy, out score);
+                }
+                catch (Exception ex) { err = ex.Message; }
+                finally
+                {
+                    if (baseCopy != null) baseCopy.Dispose();
+                    if (pieceCopy != null) pieceCopy.Dispose();
+                }
+
+                UiInvoke(delegate
+                {
+                    if (closed) return;
+                    SetBusy(false);
+                    if (res < 0)
+                    {
+                        lblStatus.Text = "自动对位失败，请手动拖动滑块"
+                                       + (err == null ? "" : "（" + err + "）");
+                        return;
+                    }
+                    clickX = ClampPiece(res);
+                    moved = true;
+                    slider.SetValue(clickX, false);
+                    captchaView.SetPiece(clickX, false);
+                    lblStatus.Text = "已自动对位 X=" + clickX.ToString()
+                                   + "（匹配度 " + score.ToString("0.00") + "），可微调后点「登录」";
+                });
+            });
+        }
+
+        // ---------------- 缺口定位（白色描边 + 形状 + 内容相关性） ----------------
+        // 这个服务返回的背景图上会画 1~2 个"白色描边拼图轮廓"，只有一个是真缺口，
+        // 其余是干扰轮廓（有时形状和拼图块完全一样，光看形状分不出来）。实测有两条线索：
+        //   a) 形状：真缺口轮廓 ≈ 拼图块的不透明掩码（IoU 接近 1）；
+        //   b) 内容：真缺口内部残留的就是拼图块那一块的图像（被压暗/模糊过），和拼图块
+        //      的灰度高度相关（实测 0.8~0.98）；干扰轮廓内部是原图内容，相关性接近 0。
+        // 所以先用 IoU 过滤形状，再取灰度相关性最高的那个，实测 13/13 通过校验。
+        // 返回"拼图位图左上角应放的 x" = 轮廓左边界 + 1 - 拼图块左边距。
+        // 已用真实接口验证：x 落在缺口、y 固定 5 时 check 返回 0000，容差约 ±5px
+        // （y 填缺口的真实纵坐标反而会失败）。都认不出来时返回 -1，交给用户手动拖。
+        private static int FindGapOffset(Bitmap baseBmp, Bitmap pieceBmp, out double bestScore)
+        {
+            bestScore = 0;
+            int bw, bh, pgw, pgh;
+            byte[] gray = BitmapToGray(baseBmp, out bw, out bh);
+            byte[] pieceGray = BitmapToGray(pieceBmp, out pgw, out pgh);
+            if (pgw <= 0 || pgh <= 0) throw new Exception("图片尺寸异常");
+
+            int pmnx, pmny, pmxx, pmxy;
+            bool[] pieceMask = AlphaMask(pieceBmp, out pmnx, out pmny, out pmxx, out pmxy);
+            int pcw = pmxx - pmnx + 1, pch = pmxy - pmny + 1;
+            if (pcw < 8 || pch < 8) throw new Exception("拼图块透明区域过大");
+
+            bool[] pieceCrop = new bool[pcw * pch];
+            for (int y = 0; y < pch; y++)
+                for (int x = 0; x < pcw; x++)
+                    pieceCrop[y * pcw + x] = pieceMask[(pmny + y) * pgw + pmnx + x];
+
+            bool[] white = WhiteMask(baseBmp, 245, bw, bh);
+            if (CountTrue(white) < 20) white = WhiteMask(baseBmp, 232, bw, bh);
+            if (CountTrue(white) < 20) throw new Exception("背景图里找不到白色描边");
+
+            bool[] reach = FloodFromBorder(white, bw, bh);
+            bool[] filled = new bool[bw * bh];
+            for (int i = 0; i < filled.Length; i++) filled[i] = white[i] || !reach[i];
+
+            bool[] visited = new bool[bw * bh];
+            int bestX = -1;
+            double bestCorr = 0;
+
+            for (int seed = 0; seed < white.Length; seed++)
+            {
+                if (!white[seed] || visited[seed]) continue;
+
+                int minX = bw, maxX = -1, minY = bh, maxY = -1, area = 0;
+                Stack<int> stack = new Stack<int>();
+                stack.Push(seed);
+                visited[seed] = true;
+                while (stack.Count > 0)
+                {
+                    int p = stack.Pop();
+                    int x = p % bw, y = p / bw;
+                    area++;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = x + dx, ny = y + dy;
+                            if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue;
+                            int np = ny * bw + nx;
+                            if (white[np] && !visited[np])
+                            {
+                                visited[np] = true;
+                                stack.Push(np);
+                            }
+                        }
+                    }
+                }
+
+                int cw = maxX - minX + 1, ch = maxY - minY + 1;
+                if (area < 60 || area > 600) continue;
+                if (cw < pcw - 8 || cw > pcw + 8) continue;
+                if (ch < pch - 8 || ch > pch + 8) continue;
+
+                bool[] cand = new bool[cw * ch];
+                for (int y = 0; y < ch; y++)
+                    for (int x = 0; x < cw; x++)
+                        cand[y * cw + x] = filled[(minY + y) * bw + minX + x];
+
+                double iou = MaskIoU(cand, cw, ch, pieceCrop, pcw, pch);
+                if (iou < 0.65) continue;   // 形状都不像，直接跳过
+
+                double corr = Correlation(gray, bw, minX, minY, cw, ch,
+                                          pieceGray, pgw, pmnx, pmny, pieceCrop, pcw, pch);
+                if (bestX < 0 || corr > bestCorr)
+                {
+                    bestCorr = corr;
+                    bestX = minX;
+                }
+            }
+
+            if (bestX < 0 || bestCorr < 0.65) return -1;   // 认不出来就交给用户手动拖
+            bestScore = bestCorr;
+
+            // 描边画在缺口外沿 1px；拼图块内容在画布里还有 pmnx 的透明边距
+            int bx = bestX + 1 - pmnx;
+            if (bx < 0) bx = 0;
+            int xMax = bw - pgw;
+            if (xMax < 0) xMax = 0;
+            if (bx > xMax) bx = xMax;
+            return bx;
+        }
+
+        // 拼图块的 alpha 掩码，同时给出内容包围盒
+        private static bool[] AlphaMask(Bitmap bmp, out int minX, out int minY, out int maxX, out int maxY)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            bool[] mask = new bool[w * h];
+            minX = w; minY = h; maxX = -1; maxY = -1;
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (buf[row + x * 4 + 3] <= 128) continue;
+                        mask[y * w + x] = true;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+            return mask;
+        }
+
+        // 近白掩码：描边是纯白，三通道都过阈值才认（避免把亮色高光当成描边）
+        private static bool[] WhiteMask(Bitmap bmp, int threshold, int w, int h)
+        {
+            bool[] mask = new bool[w * h];
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = row + x * 4;   // BGRA
+                        if (buf[i] >= threshold && buf[i + 1] >= threshold && buf[i + 2] >= threshold)
+                            mask[y * w + x] = true;
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+            return mask;
+        }
+
+        private static byte[] BitmapToGray(Bitmap bmp, out int w, out int h)
+        {
+            w = bmp.Width;
+            h = bmp.Height;
+            byte[] gray = new byte[w * h];
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride, outRow = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = row + x * 4;
+                        gray[outRow + x] = (byte)((buf[i] * 28 + buf[i + 1] * 151 + buf[i + 2] * 77) >> 8);
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+            return gray;
+        }
+
+        // 从图像四边向内 flood 非描边像素；填不到的区域就是轮廓内部（等价于填洞）
+        private static bool[] FloodFromBorder(bool[] wall, int w, int h)
+        {
+            bool[] reach = new bool[w * h];
+            Stack<int> stack = new Stack<int>();
+            for (int x = 0; x < w; x++)
+            {
+                PushIfFree(stack, reach, wall, x, w, h);
+                PushIfFree(stack, reach, wall, (h - 1) * w + x, w, h);
+            }
+            for (int y = 0; y < h; y++)
+            {
+                PushIfFree(stack, reach, wall, y * w, w, h);
+                PushIfFree(stack, reach, wall, y * w + w - 1, w, h);
+            }
+            while (stack.Count > 0)
+            {
+                int p = stack.Pop();
+                int x = p % w, y = p / w;
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = x + (d == 0 ? -1 : d == 1 ? 1 : 0);
+                    int ny = y + (d == 2 ? -1 : d == 3 ? 1 : 0);
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                    PushIfFree(stack, reach, wall, ny * w + nx, w, h);
+                }
+            }
+            return reach;
+        }
+
+        private static void PushIfFree(Stack<int> stack, bool[] reach, bool[] wall, int p, int w, int h)
+        {
+            if (p < 0 || p >= reach.Length) return;
+            if (reach[p] || wall[p]) return;
+            reach[p] = true;
+            stack.Push(p);
+        }
+
+        // 把候选形状按最近邻缩放到拼图块掩码尺寸后算 IoU
+        private static double MaskIoU(bool[] a, int aw, int ah, bool[] b, int bw, int bh)
+        {
+            int inter = 0, uni = 0;
+            for (int y = 0; y < bh; y++)
+            {
+                int ay = ah == bh ? y : (int)((long)y * ah / bh);
+                for (int x = 0; x < bw; x++)
+                {
+                    int ax = aw == bw ? x : (int)((long)x * aw / bw);
+                    bool va = a[ay * aw + ax];
+                    bool vb = b[y * bw + x];
+                    if (va && vb) inter++;
+                    if (va || vb) uni++;
+                }
+            }
+            return uni == 0 ? 0 : (double)inter / uni;
+        }
+
+        // 候选缺口内部的灰度 vs 拼图块灰度（掩码内做皮尔逊相关）
+        private static double Correlation(byte[] gray, int gw, int gx, int gy, int cw, int ch,
+                                          byte[] pieceGray, int pw, int pmnx, int pmny,
+                                          bool[] pieceCrop, int pcw, int pch)
+        {
+            int n = 0;
+            double sx = 0, sy = 0, sxy = 0, sxx = 0, syy = 0;
+            for (int y = 0; y < pch; y++)
+            {
+                int cy = gy + (int)((long)y * ch / pch);
+                int py = pmny + y;
+                for (int x = 0; x < pcw; x++)
+                {
+                    if (!pieceCrop[y * pcw + x]) continue;
+                    int cx = gx + (int)((long)x * cw / pcw);
+                    double a = gray[cy * gw + cx];
+                    double b = pieceGray[py * pw + pmnx + x];
+                    n++;
+                    sx += a; sy += b; sxy += a * b; sxx += a * a; syy += b * b;
+                }
+            }
+            if (n < 30) return 0;
+            double vx = n * sxx - sx * sx;
+            double vy = n * syy - sy * sy;
+            if (vx < 1 || vy < 1) return 0;
+            return (n * sxy - sx * sy) / Math.Sqrt(vx * vy);
+        }
+
+        private static int CountTrue(bool[] flags)
+        {
+            int n = 0;
+            for (int i = 0; i < flags.Length; i++) if (flags[i]) n++;
+            return n;
+        }
+
+        // ---------------- 登录 ----------------
+        private void OnLogin(object sender, EventArgs e)
+        {
+            if (busy || closed) return;
             string user = txtUser.Text.Trim().ToLowerInvariant();
             string pass = txtPass.Text;
             if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pass))
             {
-                MessageBox.Show(this, "请输入账号和密码", "手动登录", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                lblStatus.Text = "请输入账号和密码";
+                (string.IsNullOrEmpty(user) ? txtUser : txtPass).Focus();
                 return;
             }
-            if (captchaImage == null || string.IsNullOrEmpty(captchaSecret) || clickX < 0)
+            if (!CaptchaReady)
             {
-                MessageBox.Show(this, "请先获取验证码并点击图中缺口位置", "手动登录", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                lblStatus.Text = "请先点击「获取/刷新验证码」";
+                return;
+            }
+            if (!moved)
+            {
+                lblStatus.Text = "请先拖动滑块（或直接拖动图上的拼图块）把拼图块对准缺口";
                 return;
             }
 
             SetBusy(true);
             lblStatus.Text = "正在校验滑块并登录…";
-            try
+
+            // 固定本次请求的坐标，后台线程不再读取控件
+            string pointJson = "{\"x\":" + clickX.ToString(CultureInfo.InvariantCulture)
+                             + ",\"y\":" + CAPTCHA_Y.ToString(CultureInfo.InvariantCulture) + "}";
+            string secret = captchaSecret, token = captchaToken;
+            int px = clickX;
+            Session doneSession = null;
+            string err = null;
+
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                string pointJson = "{\"x\":" + Math.Max(0, clickX - 2).ToString(CultureInfo.InvariantCulture) + ",\"y\":5}";
-                string encPoint = AesEcbString(captchaSecret, pointJson);
-                string checkBody = "{\"captchaType\":\"blockPuzzle\",\"pointJson\":" + Json.Quote(encPoint)
-                                 + ",\"token\":" + Json.Quote(captchaToken) + "}";
-                HttpResult chk = Req(AUTH_API + "/upms/public/captcha/check", "POST", checkBody,
-                    JsonPostHeaders(), new CookieContainer(), true, 20000);
-                object chkObj = Json.Parse(chk.Body);
-                if (DictStr(chkObj, "repCode") != "0000")
-                    throw new Exception("滑块未通过，请刷新验证码重新点选");
+                try
+                {
+                    string encPoint = AesEcbString(secret, pointJson);
+                    string checkBody = "{\"captchaType\":\"blockPuzzle\",\"pointJson\":" + Json.Quote(encPoint)
+                                     + ",\"token\":" + Json.Quote(token) + "}";
+                    HttpResult chk = Req(AUTH_API + "/upms/public/captcha/check", "POST", checkBody,
+                        JsonPostHeaders(), new CookieContainer(), true, 20000);
+                    object chkObj = Json.Parse(chk.Body);
+                    if (DictStr(chkObj, "repCode") != "0000")
+                    {
+                        throw new Exception("滑块未通过：" + DictStr(chkObj, "repMsg")
+                                          + "（x=" + px.ToString() + "）。验证码已作废，"
+                                          + "请点「获取/刷新验证码」换一张后重试。");
+                    }
 
-                string verification = AesEcbString(captchaSecret, captchaToken + "---" + pointJson);
-                object captcha = new Dictionary<string, object>();
-                ((Dictionary<string, object>)captcha)["captchaVerification"] = verification;
+                    // 校验通过：server 要求 verification = AES(token + "---" + pointJson)
+                    string verification = AesEcbString(secret, token + "---" + pointJson);
+                    object captcha = new Dictionary<string, object>();
+                    ((Dictionary<string, object>)captcha)["captchaVerification"] = verification;
 
-                Session s = FindOrCreateSession(user, pass);
-                if (!DoLogin(s, captcha))
-                    throw new Exception("登录失败，请查看 heartbeat.log");
+                    Session s = FindOrCreateSession(user, pass);
+                    if (!DoLogin(s, captcha))
+                        throw new Exception("登录失败，请查看 heartbeat.log");
+                    SaveCachedToken(s);
+                    SaveAccountNames();
+                    doneSession = s;
+                }
+                catch (Exception ex) { err = ex.Message; }
 
-                SaveCachedToken(s);
-                SaveAccountNames();
-                // 注意：token 已在 DoLogin(s,...) 内部写入 s 自身，不能再回写到 seed/target，
-                // 否则登录第二个账号时会把它的 token 覆盖到第一个账号。
-                txtPass.Text = "";   // 密码立即从内存控件清除
-                WriteLog(Stamp() + " manual login OK [" + Mask(user) + "]");
-                DialogResult = DialogResult.OK;
-            }
-            catch (Exception ex)
+                UiInvoke(delegate
+                {
+                    if (closed) return;
+                    SetBusy(false);
+                    if (doneSession != null)
+                    {
+                        // token 已在 DoLogin 内写入该会话，不能回写到 seed/target，
+                        // 否则登录第二个账号时会把 token 覆盖到第一个账号。
+                        txtPass.Text = "";   // 密码立即从内存控件清除
+                        WriteLog(Stamp() + " manual login OK [" + Mask(user) + "]");
+                        DialogResult = DialogResult.OK;
+                        return;
+                    }
+
+                    lblStatus.Text = "登录失败：" + err;
+                });
+            });
+        }
+
+        // ---------------- 内嵌控件 ----------------
+        // 验证码画布：自绘背景图与拼图块，支持鼠标拖动 / 点击定位 / 方向键微调
+        private class CaptchaView : Control
+        {
+            private Bitmap baseBmp, pieceBmp;
+            private int pieceX, maxPiece, pieceMinX, pieceVisW;
+            private bool dragging, movedInDrag;
+            private int grabDX, downX;
+            public event EventHandler PieceChanged;
+
+            public CaptchaView()
             {
-                lblStatus.Text = "登录失败：" + ex.Message;
-                MessageBox.Show(this, ex.Message, "手动登录失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                       | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                BackColor = Color.FromArgb(246, 247, 249);
+                Cursor = Cursors.Hand;
+                TabStop = true;
             }
-            finally { SetBusy(false); }
+
+            public int PieceX { get { return pieceX; } }
+
+            public void SetImages(Bitmap baseImage, Bitmap pieceImage, int minX, int visW, int maxMove)
+            {
+                baseBmp = baseImage;
+                pieceBmp = pieceImage;
+                pieceMinX = minX;
+                pieceVisW = visW;
+                maxPiece = Math.Max(0, maxMove);
+                pieceX = 0;
+                Invalidate();
+            }
+
+            public void ClearImages()
+            {
+                baseBmp = null;
+                pieceBmp = null;
+                Invalidate();
+            }
+
+            public void SetPiece(int x, bool raise)
+            {
+                int nv = x;
+                if (nv < 0) nv = 0;
+                if (nv > maxPiece) nv = maxPiece;
+                bool changed = (nv != pieceX);
+                pieceX = nv;
+                Invalidate();
+                if (changed && raise && PieceChanged != null) PieceChanged(this, EventArgs.Empty);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.Clear(BackColor);
+                if (baseBmp == null)
+                {
+                    using (StringFormat sf = new StringFormat())
+                    {
+                        sf.Alignment = StringAlignment.Center;
+                        sf.LineAlignment = StringAlignment.Center;
+                        g.DrawString("验证码加载后显示", Font, SystemBrushes.GrayText,
+                            new RectangleF(0, 0, Width, Height), sf);
+                    }
+                    using (Pen p = new Pen(Color.FromArgb(205, 210, 216)))
+                        g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+                    return;
+                }
+
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(baseBmp, 0, 0, baseBmp.Width, baseBmp.Height);
+                if (pieceBmp != null)
+                    g.DrawImage(pieceBmp, pieceX, 0, pieceBmp.Width, pieceBmp.Height);
+                else
+                {
+                    // 拼图块图缺失时退化为红色竖线，仍可手动对齐
+                    using (Pen p = new Pen(Color.Red, 2))
+                        g.DrawLine(p, pieceX, 0, pieceX, Height);
+                }
+
+                using (Pen p = new Pen(Color.FromArgb(205, 210, 216)))
+                    g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (baseBmp == null || e.Button != MouseButtons.Left) return;
+                dragging = true;
+                movedInDrag = false;
+                grabDX = e.X - pieceX;
+                downX = e.X;
+                Capture = true;
+                Focus();
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (!dragging) return;
+                if (Math.Abs(e.X - downX) > 2) movedInDrag = true;
+                SetPiece(e.X - grabDX, true);
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                if (e.Button != MouseButtons.Left || !dragging) return;
+                dragging = false;
+                Capture = false;
+                if (!movedInDrag)
+                {
+                    // 单击：把拼图块的中心放到点击处（相当于“点缺口”）
+                    SetPiece(e.X - pieceMinX - pieceVisW / 2, true);
+                }
+            }
+
+            protected override bool IsInputKey(Keys keyData)
+            {
+                Keys k = keyData & Keys.KeyCode;
+                if (k == Keys.Left || k == Keys.Right || k == Keys.Home || k == Keys.End) return true;
+                return base.IsInputKey(keyData);
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                base.OnKeyDown(e);
+                if (baseBmp == null) return;
+                int step = e.Shift ? 10 : 1;
+                if (e.KeyCode == Keys.Left) SetPiece(pieceX - step, true);
+                else if (e.KeyCode == Keys.Right) SetPiece(pieceX + step, true);
+                else if (e.KeyCode == Keys.Home) SetPiece(0, true);
+                else if (e.KeyCode == Keys.End) SetPiece(maxPiece, true);
+            }
+        }
+
+        // 像素级滑动条：Value 就是滑块中心相对控件左边的像素位移，1:1 对应图片坐标。
+        // 原 TrackBar 把值域压缩到“宽度 - 滑块宽度”的行程，导致精度不足以通过 ±5px 校验。
+        private class SlideBar : Control
+        {
+            public const int ThumbHalfWidth = 12;   // 拇指半宽，供布局对齐使用
+            private const int ThumbW = ThumbHalfWidth * 2;
+            private int maximum = 100;
+            private int current;
+            private bool dragging;
+            public event EventHandler ValueChanged;
+
+            public SlideBar()
+            {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                       | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                Height = 36;
+                Cursor = Cursors.Hand;
+                TabStop = true;
+            }
+
+            public int Maximum
+            {
+                get { return maximum; }
+                set
+                {
+                    maximum = Math.Max(1, value);
+                    if (current > maximum) current = maximum;
+                    Invalidate();
+                }
+            }
+
+            public int Value
+            {
+                get { return current; }
+                set { SetValue(value, false); }
+            }
+
+            public void SetValue(int v, bool raise)
+            {
+                int nv = v;
+                if (nv < 0) nv = 0;
+                if (nv > maximum) nv = maximum;
+                bool changed = (nv != current);
+                current = nv;
+                Invalidate();
+                if (changed && raise && ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+
+            private void SetFromMouse(int mouseX)
+            {
+                SetValue(mouseX - ThumbW / 2, true);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Parent != null ? Parent.BackColor : SystemColors.Control);
+
+                int cy = Height / 2;
+                int x0 = ThumbW / 2;
+                int x1 = Width - ThumbW / 2;
+                int thumbCx = x0 + current;
+                if (thumbCx > x1) thumbCx = x1;
+
+                using (Pen back = new Pen(Color.FromArgb(214, 219, 225), 6))
+                {
+                    back.StartCap = LineCap.Round; back.EndCap = LineCap.Round;
+                    g.DrawLine(back, x0, cy, x1, cy);
+                }
+                if (thumbCx > x0)
+                {
+                    using (Pen fill = new Pen(Enabled ? Color.FromArgb(64, 132, 255) : Color.FromArgb(175, 182, 190), 6))
+                    {
+                        fill.StartCap = LineCap.Round; fill.EndCap = LineCap.Round;
+                        g.DrawLine(fill, x0, cy, thumbCx, cy);
+                    }
+                }
+
+                Rectangle thumb = new Rectangle(thumbCx - ThumbW / 2, cy - 14, ThumbW, 28);
+                using (GraphicsPath path = RoundRect(thumb, 8))
+                {
+                    using (SolidBrush b = new SolidBrush(Enabled ? Color.FromArgb(37, 99, 235) : Color.FromArgb(165, 172, 180)))
+                        g.FillPath(b, path);
+                    using (Pen p = new Pen(Color.White, 2))
+                        g.DrawPath(p, path);
+                }
+                using (Pen grip = new Pen(Color.FromArgb(226, 234, 255), 2))
+                {
+                    g.DrawLine(grip, thumbCx - 3, cy - 7, thumbCx - 3, cy + 7);
+                    g.DrawLine(grip, thumbCx + 3, cy - 7, thumbCx + 3, cy + 7);
+                }
+            }
+
+            private static GraphicsPath RoundRect(Rectangle r, int rad)
+            {
+                GraphicsPath p = new GraphicsPath();
+                int d = rad * 2;
+                p.AddArc(r.X, r.Y, d, d, 180, 90);
+                p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                p.CloseFigure();
+                return p;
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                dragging = true;
+                Capture = true;
+                Focus();
+                SetFromMouse(e.X);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (dragging) SetFromMouse(e.X);
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                if (e.Button != MouseButtons.Left) return;
+                dragging = false;
+                Capture = false;
+            }
+
+            protected override bool IsInputKey(Keys keyData)
+            {
+                Keys k = keyData & Keys.KeyCode;
+                if (k == Keys.Left || k == Keys.Right || k == Keys.Home || k == Keys.End) return true;
+                return base.IsInputKey(keyData);
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                base.OnKeyDown(e);
+                int step = e.Shift ? 10 : 1;
+                if (e.KeyCode == Keys.Left) SetValue(current - step, true);
+                else if (e.KeyCode == Keys.Right) SetValue(current + step, true);
+                else if (e.KeyCode == Keys.Home) SetValue(0, true);
+                else if (e.KeyCode == Keys.End) SetValue(maximum, true);
+            }
+        }
+
+        // 一次验证码的完整数据（后台线程产出，UI 线程接管位图）
+        private class CapData
+        {
+            public Bitmap Base, Piece;
+            public int PieceMinX, PieceMinY, PieceW, PieceH;
+            public string Secret, Token;
+
+            public void Dispose()
+            {
+                if (Base != null) { Base.Dispose(); Base = null; }
+                if (Piece != null) { Piece.Dispose(); Piece = null; }
+            }
         }
     }
 
