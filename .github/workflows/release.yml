@@ -57,7 +57,7 @@ jobs:
             'install-guest-keepalive.ps1', 'uninstall-guest-keepalive.ps1'
           )
           foreach ($f in $pack) { Copy-Item $f build\ -Force }
-          Compress-Archive -Path build\* -DestinationPath build\ctyunclick-v3.0.zip -Force
+          Compress-Archive -Path build\* -DestinationPath build\ctyunclick-v3.1.zip -Force
 
       - name: Create GitHub Release
         shell: pwsh
@@ -65,6 +65,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ github.ref_name }}" `
-            build/ClickKeepAlive.exe build/ctyunclick-v3.0.zip `
+            build/ClickKeepAlive.exe build/ctyunclick-v3.1.zip `
             --title "ctyunclick ${{ github.ref_name }}" `
             --notes "Auto-built from source by GitHub Actions (.NET Framework 4 csc)."

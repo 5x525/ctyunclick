@@ -53,7 +53,7 @@
 - `GET /instance/list`、`POST /instance/{start,refresh,heartbeat,connect,...}`、`GET /service/status`
 - 状态码：`100/4`=运行中，`3`=关机，`5`=排队
 
-## 四、编译（v3.0 统一版）
+## 四、编译（v3.1 统一版）
 
 已用 Windows 自带 .NET Framework 4 的 csc 在本机编译验证通过（退出码 0），并做过 60+ 秒实机运行测试。
 
@@ -82,7 +82,7 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 | 工作流 | 触发 | 产出 |
 | --- | --- | --- |
-| `.github/workflows/build.yml` | push 到 `main` / PR / Actions 页手动 `workflow_dispatch` | 在 `windows-latest` 上用系统自带的 .NET Framework 4 `csc.exe` 编译 `ClickKeepAlive.exe`，校验 PE 头，把 exe + 源码 + guest 脚本 + README 打成 zip，上传为 artifact `ctyunclick-v3.0` |
+| `.github/workflows/build.yml` | push 到 `main` / PR / Actions 页手动 `workflow_dispatch` | 在 `windows-latest` 上用系统自带的 .NET Framework 4 `csc.exe` 编译 `ClickKeepAlive.exe`，校验 PE 头，把 exe + 源码 + guest 脚本 + README 打成 zip，上传为 artifact `ctyunclick-v3.1` |
 | `.github/workflows/release.yml` | 推送 `v*` tag | 编译后自动创建 GitHub Release，附带 exe 和 zip |
 
 在 Actions 页面手动运行 build 工作流后下载 artifact，或直接到 Releases 页面取 exe 即可。
@@ -158,7 +158,7 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 16:52:32 [t13793845615] fake mouse batch #1 sent=4 total=4 ack=0
 ```
 
-同时 `heartbeat.log` 确认托盘侧正常：`ctyunkeep v3.0 starting, accounts=1`、每日积分随机时刻、积分领取 `HTTP 200`、本地 F15 心跳、云端实例换票 OK。
+同时 `heartbeat.log` 确认托盘侧正常：`ctyunkeep v3.1 starting, accounts=1`、每日积分随机时刻、积分领取 `HTTP 200`、本地 F15 心跳、云端实例换票 OK。
 
 ### 6.3 行为边界
 
