@@ -792,6 +792,16 @@ internal static class KeepAliveTray
                                               btnLogin, btnCancel, note });
             AcceptButton = btnLogin;
             CancelButton = btnCancel;
+            this.FormClosing += new FormClosingEventHandler(OnFormClosing);
+        }
+
+        private void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            // 释放验证码图片资源，避免 GDI+ 句柄泄漏
+            if (captchaBmp != null) { captchaBmp.Dispose(); captchaBmp = null; }
+            if (jigsawBmp != null) { jigsawBmp.Dispose(); jigsawBmp = null; }
+            captchaImage = null;
+            if (picCaptcha.Image != null) { picCaptcha.Image.Dispose(); picCaptcha.Image = null; }
         }
 
         private void SetBusy(bool value)
@@ -831,6 +841,7 @@ internal static class KeepAliveTray
                 {
                     newBmp = new Bitmap(ms);
                 }
+                captchaImage = null;   // 原始字节不再需要，释放引用
                 if (picCaptcha.Image != null) picCaptcha.Image.Dispose();
                 captchaBmp = newBmp;
 
@@ -1804,6 +1815,10 @@ internal static class KeepAliveTray
         try { pulseTimer.Stop(); pulseTimer.Dispose(); trayIcon.Visible = false; trayIcon.Dispose(); }
         catch (Exception) { }
         SetThreadExecutionState(ES_CONTINUOUS);
+        // 退出前主动回收内存，确保 WebSocket/Timer/Bitmap 等资源释放
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
         Environment.Exit(0);
     }
 }

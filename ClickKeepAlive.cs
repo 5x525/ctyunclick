@@ -23,6 +23,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -244,8 +245,16 @@ internal static class ClickKeepAlive
     // ========================================================================
     // 加密工具
     // ========================================================================
-    private static byte[] Sha1(byte[] b) { return new SHA1CryptoServiceProvider().ComputeHash(b); }
-    private static byte[] Md5(byte[] b) { return new MD5CryptoServiceProvider().ComputeHash(b); }
+    private static byte[] Sha1(byte[] b)
+    {
+        using (var sha = new SHA1CryptoServiceProvider())
+            return sha.ComputeHash(b);
+    }
+    private static byte[] Md5(byte[] b)
+    {
+        using (var md5 = new MD5CryptoServiceProvider())
+            return md5.ComputeHash(b);
+    }
     private static string HexUpper(byte[] b) { return BitConverter.ToString(b).Replace("-", ""); }
 
     // MGF1-SHA1
@@ -304,7 +313,8 @@ internal static class ClickKeepAlive
 
         const int HL = 20; // SHA1
         byte[] seed = new byte[HL];
-        new RNGCryptoServiceProvider().GetBytes(seed);
+        using (var rng = new RNGCryptoServiceProvider())
+            rng.GetBytes(seed);
         int iLen = keyLen - 1 - HL;
         byte[] block = new byte[iLen];
         byte[] pwHash = Sha1(new byte[0]); // 空口令
@@ -419,7 +429,9 @@ internal static class ClickKeepAlive
     private static string RandomDeviceCode()
     {
         const string chars = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        byte[] buf = new byte[32]; new RNGCryptoServiceProvider().GetBytes(buf);
+        byte[] buf = new byte[32];
+        using (var rng = new RNGCryptoServiceProvider())
+            rng.GetBytes(buf);
         StringBuilder sb = new StringBuilder("web_");
         for (int i = 0; i < 32; i++) sb.Append(chars[buf[i] % chars.Length]);
         return sb.ToString();
@@ -492,7 +504,6 @@ internal static class ClickKeepAlive
         private string eid = "";
         private byte[] aesKey = null;   // encKey 解出的 key（仅用于解 encData）
         private byte[] reqKey = null;   // evalue：加密请求体/解 edata 用
-        private RSACryptoServiceProvider rsa = null;
         private long seq = 0, lastReq = 0;
 
         public CtyunClient(string deviceCode) { this.deviceCode = deviceCode; }
@@ -536,8 +547,16 @@ internal static class ClickKeepAlive
         // POST /api/auth/client/negotiationEncKey ：RSA2048(PKCS1v1.5) 交换 32 字节 AES key
         public void Negotiate()
         {
-            rsa = new RSACryptoServiceProvider(2048);
-            byte[] spki = ExportSpki(rsa);
+            RSACryptoServiceProvider rsa = new RSACryptoServiceProvider(2048);
+            byte[] spki;
+            try
+            {
+                spki = ExportSpki(rsa);
+            }
+            finally
+            {
+                rsa.Dispose();
+            }
             string certData = Convert.ToBase64String(spki);
 
             string reqId = ReqId(), ts = DateTimeOffset.Now.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
@@ -739,9 +758,9 @@ internal static class ClickKeepAlive
                 Buffer.BlockCopy(all, pos, chunk, 0, need); pos += need;
                 Step(chunk);
             }
-            MemoryStream nb = new MemoryStream();
-            if (pos < all.Length) nb.Write(all, pos, all.Length - pos);
-            buf = nb;
+            // 复用同一 MemoryStream，避免每次 Pump 分配新对象
+            buf.SetLength(0);
+            if (pos < all.Length) buf.Write(all, pos, all.Length - pos);
         }
 
         private void Step(byte[] chunk)
@@ -1161,8 +1180,6 @@ internal static class ClickKeepAlive
             }, null, 3000, Timeout.Infinite);
         }
 
-        // 缓存 cfg 供重建使用
-        private ChannelCfg lastCfg;
         private ClickChannel BuildDisplay(ClickChannel m)
         {
             ChannelCfg c = CfgFor(mcfg, "DISPLAY", 2, new int[] { 1 }, SUB_HEART_MS);
@@ -1298,7 +1315,6 @@ internal static class ClickKeepAlive
     // ========================================================================
     // 入口
     // ========================================================================
-    private static readonly List<Worker> workers = new List<Worker>();
 
     private static string ExeDir()
     {
@@ -1339,6 +1355,7 @@ internal static class ClickKeepAlive
     private static Thread monitorThread;
     private static string clickDir = "";
     private static string clickDataDir = "";
+    private static int memLogCounter = 0;   // 每 20 轮（~5 分钟）输出一次内存
 
     public static void StartClick(string[] args)
     {
@@ -1351,6 +1368,8 @@ internal static class ClickKeepAlive
         // 强制 TLS 1.2（.NET4 默认可能只到 TLS1.0，与云网关握手失败）
         try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
         catch (Exception) { try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch (Exception) { } }
+        // 提高连接池上限，避免多 Worker 同时请求时排队堆积
+        try { ServicePointManager.DefaultConnectionLimit = 10; } catch (Exception) { }
 
         clickDataDir = Path.Combine(clickDir, "click-data");
         clickStop = false;
@@ -1407,8 +1426,11 @@ internal static class ClickKeepAlive
             activeWorkers.Clear();
             knownTokens.Clear();
         }
-        lock (workers) workers.Clear();
         Log(reason);
+        // 释放所有 Worker 关联的 WebSocket/Timer/线程后，主动回收内存
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
     }
 
     private static void MonitorLoop()
@@ -1417,6 +1439,19 @@ internal static class ClickKeepAlive
         {
             try { if (clickEnabled) SyncWorkers(); }
             catch (Exception ex) { Log("token monitor error: " + Trunc(ex.Message, 160)); }
+            // 每 ~5 分钟输出一次进程内存占用，便于观察是否有内存泄漏
+            if (++memLogCounter >= 20)
+            {
+                memLogCounter = 0;
+                try
+                {
+                    Process p = Process.GetCurrentProcess();
+                    long ws = p.WorkingSet64;
+                    long pm = p.PeakWorkingSet64;
+                    Log("mem: WS=" + (ws / 1024 / 1024) + "MB peak=" + (pm / 1024 / 1024) + "MB workers=" + activeWorkers.Count);
+                }
+                catch (Exception) { }
+            }
             for (int i = 0; i < 15 && !clickStop; i++) Thread.Sleep(1000);
         }
     }
@@ -1457,7 +1492,6 @@ internal static class ClickKeepAlive
                 Worker w = new Worker(kv.Key, kv.Value, clickDataDir);
                 activeWorkers[kv.Key] = w;
                 knownTokens[kv.Key] = kv.Value;
-                lock (workers) { workers.Clear(); workers.AddRange(activeWorkers.Values); }
                 w.Start();
                 Log("worker started for " + kv.Key + " (unified tray)");
             }
