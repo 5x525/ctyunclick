@@ -48,7 +48,7 @@ internal static class KeepAliveTray
     private const int PULSE_BASE_MS = 100000;
     private const int PULSE_JITTER_MS = 19000;
     private const long MAX_LOG_BYTES = 512 * 1024;
-    private const string APP_VERSION = "3.0";   // 统一版：托盘登录/积分 + Clink 三通道协议级保活
+    private const string APP_VERSION = "3.0";   // 统一版：托盘登录/积分 + Click 三通道协议级保活
 
     // ---------------- 新增：平台接口常量 ----------------
     private const string AUTH_API = "https://www.teleai.com.cn/teleai-api";
@@ -178,7 +178,7 @@ internal static class KeepAliveTray
 
         trayIcon = new NotifyIcon();
         trayIcon.Icon = System.Drawing.SystemIcons.Shield;
-        trayIcon.Text = "保活 v" + APP_VERSION + "（" + sessions.Count.ToString() + " 账号 + Clink）";
+        trayIcon.Text = "保活 v" + APP_VERSION + "（" + sessions.Count.ToString() + " 账号 + Click）";
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add("手动登录（账号+密码+滑块）", null, new EventHandler(OnManualLogin));
         menu.Items.Add(new ToolStripSeparator());
@@ -186,11 +186,11 @@ internal static class KeepAliveTray
         menu.Items.Add("立即云端保活一次（实例+换票）", null, new EventHandler(OnCloudPulse));
         menu.Items.Add("立即领取今日积分", null, new EventHandler(OnClaimNow));
         menu.Items.Add(new ToolStripSeparator());
-        ToolStripMenuItem clinkSw = new ToolStripMenuItem("Clink 三通道保活（已启用）");
-        clinkSw.Checked = true;
-        clinkSw.Click += new EventHandler(OnToggleClink);
-        menu.Items.Add(clinkSw);
-        menu.Items.Add("Clink 状态 / 立即重连", null, new EventHandler(OnClinkStatus));
+        ToolStripMenuItem clickSw = new ToolStripMenuItem("Click 三通道保活（已启用）");
+        clickSw.Checked = true;
+        clickSw.Click += new EventHandler(OnToggleClick);
+        menu.Items.Add(clickSw);
+        menu.Items.Add("Click 状态 / 立即重连", null, new EventHandler(OnClickStatus));
         menu.Items.Add("打开日志", null, new EventHandler(OnOpenLog));
         menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem autoStart = new ToolStripMenuItem("开机自动启动");
@@ -220,7 +220,7 @@ internal static class KeepAliveTray
                  + "ms random, cloud interval "
                  + (CLOUD_REFRESH_SEC - CLOUD_REFRESH_JITTER_SEC) + "~"
                  + (CLOUD_REFRESH_SEC + CLOUD_REFRESH_JITTER_SEC) + "s random");
-        WriteLog(Stamp() + " Clink three-channel monitor active: tokens auto-discovered after manual login");
+        WriteLog(Stamp() + " Click three-channel monitor active: tokens auto-discovered after manual login");
         Pulse("startup");
         Application.Run();
     }
@@ -1771,35 +1771,35 @@ internal static class KeepAliveTray
         WriteLog(Stamp() + " fatal exception suppressed (no popup): " + (obj == null ? "unknown" : obj.ToString()));
     }
 
-    // ---- Clink 三通道托盘控制 ----
-    private static void OnToggleClink(object sender, EventArgs e)
+    // ---- Click 三通道托盘控制 ----
+    private static void OnToggleClick(object sender, EventArgs e)
     {
         ToolStripMenuItem item = sender as ToolStripMenuItem;
         if (item == null) return;
         bool on = !item.Checked;
-        try { ClinkKeepAlive.SetClinkEnabled(on); }
-        catch (Exception ex) { WriteLog(Stamp() + " toggle clink failed: " + ex.Message); return; }
+        try { ClickKeepAlive.SetClickEnabled(on); }
+        catch (Exception ex) { WriteLog(Stamp() + " toggle click failed: " + ex.Message); return; }
         item.Checked = on;
-        item.Text = on ? "Clink 三通道保活（已启用）" : "Clink 三通道保活（已停用）";
-        WriteLog(Stamp() + " Clink " + (on ? "enabled" : "disabled") + " from tray");
+        item.Text = on ? "Click 三通道保活（已启用）" : "Click 三通道保活（已停用）";
+        WriteLog(Stamp() + " Click " + (on ? "enabled" : "disabled") + " from tray");
     }
 
-    private static void OnClinkStatus(object sender, EventArgs e)
+    private static void OnClickStatus(object sender, EventArgs e)
     {
         try
         {
-            string st = ClinkKeepAlive.GetStatus();
-            ClinkKeepAlive.ReconnectAll();
+            string st = ClickKeepAlive.GetStatus();
+            ClickKeepAlive.ReconnectAll();
             MessageBox.Show(st + "\r\n\r\n已触发一次重连，监控线程会在 15 秒内重建三通道。",
-                "Clink 三通道保活", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                "Click 三通道保活", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
-        catch (Exception ex) { WriteLog(Stamp() + " clink status failed: " + ex.Message); }
+        catch (Exception ex) { WriteLog(Stamp() + " click status failed: " + ex.Message); }
     }
 
     private static void OnExit(object sender, EventArgs e)
     {
         workerStop = true;
-        try { ClinkKeepAlive.StopClink(); }
+        try { ClickKeepAlive.StopClick(); }
         catch (Exception) { }
         try { pulseTimer.Stop(); pulseTimer.Dispose(); trayIcon.Visible = false; trayIcon.Dispose(); }
         catch (Exception) { }

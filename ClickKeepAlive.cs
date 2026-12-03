@@ -1,5 +1,5 @@
 // ============================================================================
-// ClinkKeepAlive — TeleAgent 云电脑协议级保活（三通道 + 假鼠标）
+// ClickKeepAlive — TeleAgent 云电脑协议级保活（三通道 + 假鼠标）
 // ----------------------------------------------------------------------------
 // 原理：复刻天翼云 PC 客户端的 Clink 协议，建立 MAIN / DISPLAY / INPUTS 三条
 // 真实 WebSocket 长连接，完成 mTLS 代理握手 + SPICE REDQ 票据认证，发 112
@@ -15,8 +15,8 @@
 //   每行一个 operationToken（Em9xR4:... 或直接 token 值）。本程序只读，不落密码。
 //
 // 编译（Windows 自带 csc，C# 5 语法）：
-//   csc /nologo /target:exe /out:ClinkKeepAlive.exe ^
-//       /reference:System.dll /reference:System.Numerics.dll ClinkKeepAlive.cs
+//   csc /nologo /target:exe /out:ClickKeepAlive.exe ^
+//       /reference:System.dll /reference:System.Numerics.dll ClickKeepAlive.cs
 //
 // 风险：第三方私有接口，随时可能变更；请仅用于自己的账号。
 // ============================================================================
@@ -33,7 +33,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-internal static class ClinkKeepAlive
+internal static class ClickKeepAlive
 {
     private const string VERSION = "1.0";
     private const string MGR_BASE = "https://agent.teleai.com.cn/teleagent-manager/v1";
@@ -55,7 +55,7 @@ internal static class ClinkKeepAlive
     private const long MAX_LOG_BYTES = 512 * 1024;
 
     private static readonly object logLock = new object();
-    private static string logFile = "clink-keepalive.log";
+    private static string logFile = "click-keepalive.log";
     private static bool verbose = false;
     private static bool noProxy = false;
 
@@ -625,7 +625,7 @@ internal static class ClinkKeepAlive
     private static string Trunc(string s, int n) { return s == null ? "" : (s.Length > n ? s.Substring(0, n) + "..." : s); }
 
     // ========================================================================
-    // ClinkChannel — 单条 WebSocket 通道的协议状态机
+    // ClickChannel — 单条 WebSocket 通道的协议状态机
     // ========================================================================
     private class ChannelCfg
     {
@@ -639,7 +639,7 @@ internal static class ClinkKeepAlive
         public string Name;
     }
 
-    private class ClinkChannel
+    private class ClickChannel
     {
         private readonly ChannelCfg cfg;
         private ClientWebSocket ws;
@@ -655,13 +655,13 @@ internal static class ClinkKeepAlive
         public int CloseCode = 0;
 
         // 回调
-        public Action<ClinkChannel> OnReady;
-        public Action<ClinkChannel, int, byte[]> OnMessage;
-        public Action<ClinkChannel> OnClose;
-        public Action<ClinkChannel, int> OnAuthFail;
-        public Action<ClinkChannel> OnHeartbeat;
+        public Action<ClickChannel> OnReady;
+        public Action<ClickChannel, int, byte[]> OnMessage;
+        public Action<ClickChannel> OnClose;
+        public Action<ClickChannel, int> OnAuthFail;
+        public Action<ClickChannel> OnHeartbeat;
 
-        public ClinkChannel(ChannelCfg c) { cfg = c; }
+        public ClickChannel(ChannelCfg c) { cfg = c; }
 
         private void L(string m) { Log("[" + cfg.Name + "] " + m); }
 
@@ -891,7 +891,7 @@ internal static class ClinkKeepAlive
         private readonly string dataDir;
         private volatile bool stop = false;
 
-        private ClinkChannel main, display, inputs;
+        private ClickChannel main, display, inputs;
         private long sessionId = 0;
         private int mouseMode = 1;
         private int sent = 0, acked = 0, reconnects = 0, netFailures = 0;
@@ -1058,21 +1058,21 @@ internal static class ClinkKeepAlive
             common.ConnectionId = 0;
 
             // 5) 构建三通道
-            ClinkChannel m = new ClinkChannel(CfgFor(common, "MAIN", 1, new int[] { 4 + 2048 }, MAIN_HEART_MS));
-            m.OnReady = delegate(ClinkChannel ch)
+            ClickChannel m = new ClickChannel(CfgFor(common, "MAIN", 1, new int[] { 4 + 2048 }, MAIN_HEART_MS));
+            m.OnReady = delegate(ClickChannel ch)
             {
                 L("MAIN READY, sending LOGIN_INFO(112)");
                 byte[] li = LoginInfo(desktopId, deskToken, DEVICE_TYPE, deviceCode, "");
                 ch.SendMsg(112, li);
                 CheckAllReady();
             };
-            m.OnHeartbeat = delegate(ClinkChannel ch) { };
-            m.OnAuthFail = delegate(ClinkChannel ch, int code)
+            m.OnHeartbeat = delegate(ClickChannel ch) { };
+            m.OnAuthFail = delegate(ClickChannel ch, int code)
             {
                 L("MAIN auth failed code=" + code + " -> someone is using this desktop, backoff " + (KICK_WAIT_SEC / 60) + "min");
                 ScheduleRetry(KICK_WAIT_SEC * 1000, "kick");
             };
-            m.OnMessage = delegate(ClinkChannel ch, int type, byte[] data)
+            m.OnMessage = delegate(ClickChannel ch, int type, byte[] data)
             {
                 if (type == 103 && data.Length >= 16)
                 {
@@ -1081,26 +1081,26 @@ internal static class ClinkKeepAlive
                     common.ConnectionId = sessionId;
                     L("MAIN_INIT mouseMode=" + (mouseMode == 2 ? "CLIENT(pos)" : "SERVER(rel)") + " session=" + sessionId);
                     // 启动 DISPLAY / INPUTS
-                    ClinkChannel dch = new ClinkChannel(CfgFor(common, "DISPLAY", 2, new int[] { 1 }, SUB_HEART_MS));
-                    dch.OnReady = delegate(ClinkChannel c2)
+                    ClickChannel dch = new ClickChannel(CfgFor(common, "DISPLAY", 2, new int[] { 1 }, SUB_HEART_MS));
+                    dch.OnReady = delegate(ClickChannel c2)
                     {
                         c2.SendMsg(101, Cat(U32(1), U32(0), U32(10485760), U32(0)));
                         CheckAllReady();
                     };
-                    dch.OnClose = delegate(ClinkChannel c2) { RestartChannel("DISPLAY"); };
-                    ClinkChannel ich = new ClinkChannel(CfgFor(common, "INPUTS", 3, new int[0], SUB_HEART_MS));
-                    ich.OnReady = delegate(ClinkChannel c2)
+                    dch.OnClose = delegate(ClickChannel c2) { RestartChannel("DISPLAY"); };
+                    ClickChannel ich = new ClickChannel(CfgFor(common, "INPUTS", 3, new int[0], SUB_HEART_MS));
+                    ich.OnReady = delegate(ClickChannel c2)
                     {
                         c2.SendMsg(103, U16(0));
                         L("INPUTS ready, fake mouse every " + MOVE_SEC + "s");
                         StartMouse(c2);
                         CheckAllReady();
                     };
-                    ich.OnMessage = delegate(ClinkChannel c2, int t2, byte[] d2)
+                    ich.OnMessage = delegate(ClickChannel c2, int t2, byte[] d2)
                     {
                         if (t2 == 111) { Interlocked.Increment(ref acked); }
                     };
-                    ich.OnClose = delegate(ClinkChannel c2) { RestartChannel("INPUTS"); };
+                    ich.OnClose = delegate(ClickChannel c2) { RestartChannel("INPUTS"); };
                     lock (chLock) { display = dch; inputs = ich; }
                     dch.Connect(); ich.Connect();
                 }
@@ -1108,7 +1108,7 @@ internal static class ClinkKeepAlive
                 else if (type == 108) L("AGENT_DISCONNECTED");
                 else if (type == 119) { L("CLIENT_OFFLINE: session taken over, backoff " + (KICK_WAIT_SEC / 60) + "min"); ScheduleRetry(KICK_WAIT_SEC * 1000, "kick"); }
             };
-            m.OnClose = delegate(ClinkChannel ch)
+            m.OnClose = delegate(ClickChannel ch)
             {
                 if (stop) return;
                 int code = ch.CloseCode;
@@ -1134,7 +1134,7 @@ internal static class ClinkKeepAlive
 
         private void CheckAllReady()
         {
-            ClinkChannel a, b, c;
+            ClickChannel a, b, c;
             lock (chLock) { a = main; b = inputs; c = display; }
             if (a != null && a.Ready && b != null && b.Ready && c != null && c.Ready)
                 L("ALL THREE CHANNELS READY (mouse sent=" + sent + " ack=" + acked + ")");
@@ -1143,7 +1143,7 @@ internal static class ClinkKeepAlive
         private void RestartChannel(string which)
         {
             if (stop) return;
-            ClinkChannel m;
+            ClickChannel m;
             lock (chLock) { m = main; }
             if (m == null || !m.Ready) return;
             Timer t = null;
@@ -1163,26 +1163,26 @@ internal static class ClinkKeepAlive
 
         // 缓存 cfg 供重建使用
         private ChannelCfg lastCfg;
-        private ClinkChannel BuildDisplay(ClinkChannel m)
+        private ClickChannel BuildDisplay(ClickChannel m)
         {
             ChannelCfg c = CfgFor(mcfg, "DISPLAY", 2, new int[] { 1 }, SUB_HEART_MS);
-            ClinkChannel d = new ClinkChannel(c);
-            d.OnReady = delegate(ClinkChannel x) { x.SendMsg(101, Cat(U32(1), U32(0), U32(10485760), U32(0))); CheckAllReady(); };
-            d.OnClose = delegate(ClinkChannel x) { RestartChannel("DISPLAY"); };
+            ClickChannel d = new ClickChannel(c);
+            d.OnReady = delegate(ClickChannel x) { x.SendMsg(101, Cat(U32(1), U32(0), U32(10485760), U32(0))); CheckAllReady(); };
+            d.OnClose = delegate(ClickChannel x) { RestartChannel("DISPLAY"); };
             return d;
         }
-        private ClinkChannel BuildInputs(ClinkChannel m)
+        private ClickChannel BuildInputs(ClickChannel m)
         {
             ChannelCfg c = CfgFor(mcfg, "INPUTS", 3, new int[0], SUB_HEART_MS);
-            ClinkChannel i = new ClinkChannel(c);
-            i.OnReady = delegate(ClinkChannel x) { x.SendMsg(103, U16(0)); StartMouse(x); CheckAllReady(); };
-            i.OnMessage = delegate(ClinkChannel x, int t, byte[] d) { if (t == 111) Interlocked.Increment(ref acked); };
-            i.OnClose = delegate(ClinkChannel x) { RestartChannel("INPUTS"); };
+            ClickChannel i = new ClickChannel(c);
+            i.OnReady = delegate(ClickChannel x) { x.SendMsg(103, U16(0)); StartMouse(x); CheckAllReady(); };
+            i.OnMessage = delegate(ClickChannel x, int t, byte[] d) { if (t == 111) Interlocked.Increment(ref acked); };
+            i.OnClose = delegate(ClickChannel x) { RestartChannel("INPUTS"); };
             return i;
         }
         private ChannelCfg mcfg; // 在 Connect 里赋值
 
-        private void StartMouse(ClinkChannel ch)
+        private void StartMouse(ClickChannel ch)
         {
             if (mouseTimer != null) { try { mouseTimer.Dispose(); } catch (Exception) { } }
             int[] step = new int[] { 0 };
@@ -1238,7 +1238,7 @@ internal static class ClinkKeepAlive
 
         private void CloseAll()
         {
-            ClinkChannel a, b, c;
+            ClickChannel a, b, c;
             lock (chLock) { a = main; b = display; c = inputs; }
             if (a != null) a.Close(); if (b != null) b.Close(); if (c != null) c.Close();
         }
@@ -1325,26 +1325,26 @@ internal static class ClinkKeepAlive
 
     // ========================================================================
     // 统一版 API（由 UnifiedMain 调用，不再是独立进程入口）
-    //   StartClink  非阻塞：启动后台监控线程
-    //   StopClink / SetClinkEnabled / ReconnectAll / GetStatus  供托盘菜单调用
+    //   StartClick  非阻塞：启动后台监控线程
+    //   StopClick / SetClickEnabled / ReconnectAll / GetStatus  供托盘菜单调用
     // 监控线程每 15 秒扫描 keepalive_token_*.txt：
     //   新账号 → 起 Worker；token 变化（重新登录）→ 重启 Worker；文件删除 → 停 Worker
     // 这样首次运行没有 token 也没关系：用户手动登录后会自动被发现并起三通道。
     // ========================================================================
     private static readonly Dictionary<string, Worker> activeWorkers = new Dictionary<string, Worker>();
     private static readonly Dictionary<string, string> knownTokens = new Dictionary<string, string>();
-    private static readonly object clinkLock = new object();
-    private static volatile bool clinkStop = false;
-    private static volatile bool clinkEnabled = true;
+    private static readonly object clickLock = new object();
+    private static volatile bool clickStop = false;
+    private static volatile bool clickEnabled = true;
     private static Thread monitorThread;
-    private static string clinkDir = "";
-    private static string clinkDataDir = "";
+    private static string clickDir = "";
+    private static string clickDataDir = "";
 
-    public static void StartClink(string[] args)
+    public static void StartClick(string[] args)
     {
-        clinkDir = ExeDir();
-        logFile = Path.Combine(clinkDir, "clink-keepalive.log");
-        verbose = true;   // 统一版无控制台，详细统计一律写 clink-keepalive.log
+        clickDir = ExeDir();
+        logFile = Path.Combine(clickDir, "click-keepalive.log");
+        verbose = true;   // 统一版无控制台，详细统计一律写 click-keepalive.log
         noProxy = Array.IndexOf(args, "-useproxy") < 0;   // 默认直连 WS 网关
         if (Array.IndexOf(args, "-noproxy") >= 0) noProxy = true;
 
@@ -1352,56 +1352,56 @@ internal static class ClinkKeepAlive
         try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
         catch (Exception) { try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch (Exception) { } }
 
-        clinkDataDir = Path.Combine(clinkDir, "clink-data");
-        clinkStop = false;
-        clinkEnabled = true;
+        clickDataDir = Path.Combine(clickDir, "click-data");
+        clickStop = false;
+        clickEnabled = true;
 
         monitorThread = new Thread((ThreadStart)delegate { MonitorLoop(); });
         monitorThread.IsBackground = true;
-        monitorThread.Name = "clink-token-monitor";
+        monitorThread.Name = "click-token-monitor";
         monitorThread.Start();
-        Log("=== ClinkKeepAlive v" + VERSION + " unified-tray starting, dir=" + clinkDir + " ===");
+        Log("=== ClickKeepAlive v" + VERSION + " unified-tray starting, dir=" + clickDir + " ===");
         Log("token monitor every 15s; noProxy=" + noProxy + " (WS+own HTTP direct, tray HTTP untouched)");
     }
 
-    public static void StopClink()
+    public static void StopClick()
     {
-        clinkStop = true;
-        clinkEnabled = false;
-        ClearWorkers("Clink stopped");
+        clickStop = true;
+        clickEnabled = false;
+        ClearWorkers("Click stopped");
     }
 
-    public static bool IsClinkEnabled { get { return clinkEnabled; } }
+    public static bool IsClickEnabled { get { return clickEnabled; } }
 
-    public static void SetClinkEnabled(bool on)
+    public static void SetClickEnabled(bool on)
     {
-        clinkEnabled = on;
-        if (!on) ClearWorkers("Clink disabled from tray");
-        else Log("Clink enabled from tray, monitor will pick up tokens shortly");
+        clickEnabled = on;
+        if (!on) ClearWorkers("Click disabled from tray");
+        else Log("Click enabled from tray, monitor will pick up tokens shortly");
     }
 
     public static void ReconnectAll()
     {
-        ClearWorkers("Clink reconnect requested, monitor will restart workers");
+        ClearWorkers("Click reconnect requested, monitor will restart workers");
     }
 
     public static string GetStatus()
     {
         int total = 0, ready = 0;
-        lock (clinkLock)
+        lock (clickLock)
         {
             total = activeWorkers.Count;
             foreach (Worker w in activeWorkers.Values) if (w.IsReady) ready++;
         }
-        return "Clink 三通道：" + (clinkEnabled ? "已启用" : "已停用")
+        return "Click 三通道：" + (clickEnabled ? "已启用" : "已停用")
              + "\r\n账号 " + total + " 个，三通道就绪 " + ready + " 个"
-             + "\r\n日志：clink-keepalive.log"
+             + "\r\n日志：click-keepalive.log"
              + "\r\n登录/积分/本地保活日志：heartbeat.log";
     }
 
     private static void ClearWorkers(string reason)
     {
-        lock (clinkLock)
+        lock (clickLock)
         {
             foreach (Worker w in activeWorkers.Values) { try { w.Stop(); } catch (Exception) { } }
             activeWorkers.Clear();
@@ -1413,21 +1413,21 @@ internal static class ClinkKeepAlive
 
     private static void MonitorLoop()
     {
-        while (!clinkStop)
+        while (!clickStop)
         {
-            try { if (clinkEnabled) SyncWorkers(); }
+            try { if (clickEnabled) SyncWorkers(); }
             catch (Exception ex) { Log("token monitor error: " + Trunc(ex.Message, 160)); }
-            for (int i = 0; i < 15 && !clinkStop; i++) Thread.Sleep(1000);
+            for (int i = 0; i < 15 && !clickStop; i++) Thread.Sleep(1000);
         }
     }
 
     private static void SyncWorkers()
     {
-        List<KeyValuePair<string, string>> toks = LoadTokens(clinkDir);
+        List<KeyValuePair<string, string>> toks = LoadTokens(clickDir);
         Dictionary<string, string> seen = new Dictionary<string, string>();
         foreach (KeyValuePair<string, string> kv in toks) seen[kv.Key] = kv.Value;
 
-        lock (clinkLock)
+        lock (clickLock)
         {
             // token 文件被删除 → 停掉对应 Worker
             List<string> gone = new List<string>();
@@ -1454,7 +1454,7 @@ internal static class ClinkKeepAlive
                     Log("token changed, restarting worker for " + kv.Key);
                 }
 
-                Worker w = new Worker(kv.Key, kv.Value, clinkDataDir);
+                Worker w = new Worker(kv.Key, kv.Value, clickDataDir);
                 activeWorkers[kv.Key] = w;
                 knownTokens[kv.Key] = kv.Value;
                 lock (workers) { workers.Clear(); workers.AddRange(activeWorkers.Values); }

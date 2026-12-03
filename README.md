@@ -1,15 +1,15 @@
-# ctyunclink v3.0：手动登录 + 每日积分 + Clink 三通道协议级保活
+# ctyunclick v3.0：手动登录 + 每日积分 + Click 三通道协议级保活
 
-在 `5x525/ctyunkeep` v1.2 基础上扩展，并独立为 `5x525/ctyunclink` 仓库：**一个 `ClinkKeepAlive.exe` 里同时具备**
+在 `5x525/ctyunkeep` v1.2 基础上扩展，并独立为 `5x525/ctyunclick` 仓库：**一个 `ClickKeepAlive.exe` 里同时具备**
 
 - 托盘常驻、前台手动登录（滑块验证码）、账号密码不落盘、多账号
 - 每日 9:00~10:00 随机时刻领取积分
 - 本地 F15 保活、云端实例换票（自愈拉起）
-- **Clink MAIN / DISPLAY / INPUTS 三通道 + 假鼠标协议级保活**
+- **Click MAIN / DISPLAY / INPUTS 三通道 + 假鼠标协议级保活**
 
 另外附带云电脑 guest 内静默保活脚本作为备选方案。Windows 自带 csc 可编译，C# 5，无需 NuGet。
 
-> **v3.0 关键变化**：登录、积分与 Clink 三通道全部合并进同一个 exe，不再需要先单独运行另一个程序生成 token。统一版启动后，后台监控线程每 15 秒扫描 `keepalive_token_*.txt`；你在本程序托盘里手动登录成功、写出 token 后，**15 秒内自动为该账号建立三通道**。token 失效重新登录也会自动重建会话。
+> **v3.0 关键变化**：登录、积分与 Click 三通道全部合并进同一个 exe，不再需要先单独运行另一个程序生成 token。统一版启动后，后台监控线程每 15 秒扫描 `keepalive_token_*.txt`；你在本程序托盘里手动登录成功、写出 token 后，**15 秒内自动为该账号建立三通道**。token 失效重新登录也会自动重建会话。
 
 > **重要结论**：v2.1 的 HTTP 云端保活（`instance/list` / `refresh` / `heartbeat` / `connect`）只能让实例保持“可连接”，**不能可靠阻止云电脑因桌面长时间无真实输入而休眠/关机**。真正有效的是维持一条正式 Clink 桌面会话并持续投递假鼠标，或在云电脑 guest 系统内注入真实输入。
 
@@ -60,20 +60,20 @@
 python .\build_unified.py
 ```
 
-等价的手工命令（`UnifiedMain.cs` 为统一入口，`KeepAliveTray.cs` 提供托盘/登录/积分，`ClinkKeepAlive.cs` 提供三通道）：
+等价的手工命令（`UnifiedMain.cs` 为统一入口，`KeepAliveTray.cs` 提供托盘/登录/积分，`ClickKeepAlive.cs` 提供三通道）：
 
 ```powershell
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $csc /nologo /target:winexe /out:ClinkKeepAlive.exe /main:UnifiedMain `
+& $csc /nologo /target:winexe /out:ClickKeepAlive.exe /main:UnifiedMain `
   /reference:System.dll `
   /reference:System.Windows.Forms.dll `
   /reference:System.Drawing.dll `
   /reference:System.Numerics.dll `
   /reference:System.Core.dll `
-  UnifiedMain.cs KeepAliveTray.cs ClinkKeepAlive.cs
+  UnifiedMain.cs KeepAliveTray.cs ClickKeepAlive.cs
 ```
 
-`KeepAliveTray` / `ClinkKeepAlive` 两个顶层类名不同、嵌套类互不可见，因此**无需命名空间隔离**；`/main:UnifiedMain` 指定唯一入口。合并后仓库只保留这一套源码和一个 exe，合并前的独立托盘 exe 及其编译脚本已删除。
+`KeepAliveTray` / `ClickKeepAlive` 两个顶层类名不同、嵌套类互不可见，因此**无需命名空间隔离**；`/main:UnifiedMain` 指定唯一入口。合并后仓库只保留这一套源码和一个 exe，合并前的独立托盘 exe 及其编译脚本已删除。
 
 ### 云编译（GitHub Actions）
 
@@ -81,27 +81,27 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 | 工作流 | 触发 | 产出 |
 | --- | --- | --- |
-| `.github/workflows/build.yml` | push 到 `main` / PR / Actions 页手动 `workflow_dispatch` | 在 `windows-latest` 上用系统自带的 .NET Framework 4 `csc.exe` 编译 `ClinkKeepAlive.exe`，校验 PE 头，把 exe + 源码 + guest 脚本 + README 打成 zip，上传为 artifact `ctyunclink-v3.0` |
+| `.github/workflows/build.yml` | push 到 `main` / PR / Actions 页手动 `workflow_dispatch` | 在 `windows-latest` 上用系统自带的 .NET Framework 4 `csc.exe` 编译 `ClickKeepAlive.exe`，校验 PE 头，把 exe + 源码 + guest 脚本 + README 打成 zip，上传为 artifact `ctyunclick-v3.0` |
 | `.github/workflows/release.yml` | 推送 `v*` tag | 编译后自动创建 GitHub Release，附带 exe 和 zip |
 
 在 Actions 页面手动运行 build 工作流后下载 artifact，或直接到 Releases 页面取 exe 即可。
 
 ## 五、使用步骤
 
-1. 从 Releases 下载 zip（或在 Actions artifact 里取），解压后双击 **`ClinkKeepAlive.exe`** —— 无控制台窗口，任务栏托盘出现盾牌图标，Clink 后台监控线程同时启动。
+1. 从 Releases 下载 zip（或在 Actions artifact 里取），解压后双击 **`ClickKeepAlive.exe`** —— 无控制台窗口，任务栏托盘出现盾牌图标，Click 后台监控线程同时启动。
 2. 右键托盘图标 → **手动登录（账号+密码+滑块）**。
 3. 在窗口里填账号、密码 → 点「获取/刷新验证码」→ 等图出现 → **拖动图片下方的滑动条，让图上的深色小拼图块移到白色描边的缺口处**（也可直接点缺口）→ 点「登录」。
-4. 登录成功后自动写出 `accounts.txt`（只有账号名）和 `keepalive_token_<账号>.txt`；**15 秒内 Clink 自动为该账号建立三通道**，无需再运行别的程序。
+4. 登录成功后自动写出 `accounts.txt`（只有账号名）和 `keepalive_token_<账号>.txt`；**15 秒内 Click 自动为该账号建立三通道**，无需再运行别的程序。
 5. 多账号：再次打开手动登录窗口（账号框每次留空），填入第二个账号登录即可累加；每个账号独立 token、独立 Worker、独立积分领取，互不覆盖。
-6. Token 失效时托盘状态变「待手动登录」，重复第 2 步；重新换票后 Clink 会自动重启对应 Worker。
+6. Token 失效时托盘状态变「待手动登录」，重复第 2 步；重新换票后 Click 会自动重启对应 Worker。
 
 托盘菜单：
 - 手动登录（账号+密码+滑块）
 - 立即本地保活一次（F15）
 - 立即云端保活一次（实例+换票）
 - 立即领取今日积分
-- **Clink 三通道保活（已启用）** —— 勾选开关，可临时停用正式会话
-- **Clink 状态 / 立即重连** —— 查看账号数/就绪数，并触发一次重连
+- **Click 三通道保活（已启用）** —— 勾选开关，可临时停用正式会话
+- **Click 状态 / 立即重连** —— 查看账号数/就绪数，并触发一次重连
 - 打开日志
 - 开机自动启动
 - 退出保活
@@ -110,12 +110,12 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 文件位置（都在 exe 同目录）：
 - `heartbeat.log` —— 托盘/登录/积分/本地保活日志
-- `clink-keepalive.log` —— Clink 三通道、假鼠标、ACK 日志
+- `click-keepalive.log` —— Click 三通道、假鼠标、ACK 日志
 - `accounts.txt` —— 账号名清单（无密码）
 - `keepalive_token_<账号>.txt` —— JWT 缓存（含登录态，勿外传）
-- `clink-data/` —— 每账号独立 deviceCode
+- `click-data/` —— 每账号独立 deviceCode
 
-## 六、Clink 协议级保活（已并入统一版 `ClinkKeepAlive.exe`）
+## 六、Click 协议级保活（已并入统一版 `ClickKeepAlive.exe`）
 
 这是 v3.0 的“真保活”内核，与托盘登录/积分运行在同一个进程里，目标是让平台认为**桌面上有人正在操作**，而不只是调用了管理接口。
 
@@ -133,20 +133,20 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 ### 6.2 用法
 
-直接双击 `ClinkKeepAlive.exe` 即可（托盘程序，无控制台）。首次使用走托盘「手动登录」，之后所有账号自动进入三通道保活。
+直接双击 `ClickKeepAlive.exe` 即可（托盘程序，无控制台）。首次使用走托盘「手动登录」，之后所有账号自动进入三通道保活。
 
 可选命令行参数：
 
 - `-noproxy`：强制直连（默认已是直连，显式指定用）。
 - `-useproxy`：改用系统代理连接网关；仅在直连失败时尝试。
-- 直连只作用于 **Clink 自己的 HTTP 与 WebSocket**，不改全局 `WebRequest.DefaultWebProxy`，因此不会影响托盘的登录/积分请求。
+- 直连只作用于 **Click 自己的 HTTP 与 WebSocket**，不改全局 `WebRequest.DefaultWebProxy`，因此不会影响托盘的登录/积分请求。
 
-日志：`clink-keepalive.log`（exe 同目录，超过 512KB 自动轮转为 `.old`）；托盘侧日志在 `heartbeat.log`。
+日志：`click-keepalive.log`（exe 同目录，超过 512KB 自动轮转为 `.old`）；托盘侧日志在 `heartbeat.log`。
 
 已验证输出（统一版，真实 token）：
 
 ```text
-16:51:43 === ClinkKeepAlive v1.0 unified-tray starting ===
+16:51:43 === ClickKeepAlive v1.0 unified-tray starting ===
 16:51:43 token monitor every 15s; noProxy=True (WS+own HTTP direct, tray HTTP untouched)
 16:51:58 worker started for t13793845615 (unified tray)   ← 模拟登录写出 token 后 15 秒内自动发现
 16:52:01 [MAIN] READY (auth ok), heartbeat 5000ms
@@ -161,7 +161,7 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 ### 6.3 行为边界
 
-- 该程序会建立**正式桌面会话**，可能把你手动打开的官方客户端顶下线；检测到 `119`（会话被接管）或认证失败时，会退避 30 分钟再重连。可在托盘菜单临时停用 Clink。
+- 该程序会建立**正式桌面会话**，可能把你手动打开的官方客户端顶下线；检测到 `119`（会话被接管）或认证失败时，会退避 30 分钟再重连。可在托盘菜单临时停用 Click。
 - `mouseMode=CLIENT(pos)` 时发绝对坐标鼠标包（`112`）；`SERVER(rel)` 时发相对鼠标包（`111`）。
 - 心跳和假鼠标都经过同一个发送锁，避免并发写 WebSocket。
 - 服务端 `111` ACK 有一批左右的延迟（日志里常见第 1 批 `ack=0`、第 2 批 `ack=1`），但输入包确实送达；保活效果由会话持续存在体现。
@@ -173,7 +173,7 @@ $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 ## 七、云电脑 guest 内静默保活（备选方案）
 
-当无法长期占用 Clink 会话时，可在云电脑内部以普通登录用户身份安装一个隐藏计划任务，直接注入真实输入。
+当无法长期占用 Click 会话时，可在云电脑内部以普通登录用户身份安装一个隐藏计划任务，直接注入真实输入。
 
 ### 7.1 安装
 
@@ -214,7 +214,7 @@ powershell -ExecutionPolicy Bypass -File .\install-guest-keepalive.ps1
 - **账号安全**：密码不落盘；但 JWT 缓存文件含登录态，`accounts.txt` 含账号名，均勿外传。
 - **合规**：仅用于你自己有权使用的账号，遵守平台条款；本项目非官方，与天翼云/中国电信无关。
 - **Clink 协议私有**：三通道握手、消息类型和票据格式均为逆向结果，服务端升级可能随时失效；当前已实测三通道建立、5s/30s 心跳、每批 4 条假鼠标和每批 1 个 ACK，但不代表平台永久兼容。
-- **正式会话占用**：`ClinkKeepAlive.exe` 会占用一条正式桌面连接，可能顶掉手动打开的官方客户端；被顶后程序自身也会退避 30 分钟。
+- **正式会话占用**：`ClickKeepAlive.exe` 会占用一条正式桌面连接，可能顶掉手动打开的官方客户端；被顶后程序自身也会退避 30 分钟。
 - **guest 任务需交互会话**：静默脚本必须在云电脑的普通登录用户会话下运行；SYSTEM/服务会话没有桌面输入，注入不会生效。
-- **单进程耦合**：v3.0 统一版里托盘与 Clink 在同一进程，点「退出保活」会同时停止三通道；如需 24 小时无人值守，请勿退出托盘，并勾选「开机自动启动」。
-- **单实例**：程序使用单实例互斥体，重复启动只会激活已有托盘；请只运行 `ClinkKeepAlive.exe` 这一个程序。
+- **单进程耦合**：v3.0 统一版里托盘与 Click 在同一进程，点「退出保活」会同时停止三通道；如需 24 小时无人值守，请勿退出托盘，并勾选「开机自动启动」。
+- **单实例**：程序使用单实例互斥体，重复启动只会激活已有托盘；请只运行 `ClickKeepAlive.exe` 这一个程序。

@@ -1,7 +1,7 @@
 # 私密运行数据（切勿上传）
 keepalive_token_*.txt
 accounts.txt
-clink-data/
+click-data/
 *.log
 *.log.*
 *.prev

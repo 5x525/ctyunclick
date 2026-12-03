@@ -1,4 +1,4 @@
-name: Release ctyunclink exe
+name: Release ctyunclick exe
 
 # 推送 v* tag 时自动编译并把 exe + zip 发到 GitHub Release。
 # 使用 runner 自带的 gh CLI，不依赖第三方 action。
@@ -28,36 +28,36 @@ jobs:
           if (-not $csc) { throw "csc.exe not found on this runner" }
           "path=$csc" >> $env:GITHUB_OUTPUT
 
-      - name: Compile ClinkKeepAlive.exe
+      - name: Compile ClickKeepAlive.exe
         shell: pwsh
         run: |
           $csc = "${{ steps.csc.outputs.path }}"
           New-Item -ItemType Directory -Path build -Force | Out-Null
-          & $csc /nologo /target:winexe /out:build\ClinkKeepAlive.exe /main:UnifiedMain `
+          & $csc /nologo /target:winexe /out:build\ClickKeepAlive.exe /main:UnifiedMain `
             /reference:System.dll `
             /reference:System.Windows.Forms.dll `
             /reference:System.Drawing.dll `
             /reference:System.Numerics.dll `
             /reference:System.Core.dll `
-            UnifiedMain.cs KeepAliveTray.cs ClinkKeepAlive.cs
+            UnifiedMain.cs KeepAliveTray.cs ClickKeepAlive.cs
           if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
 
       - name: Verify PE and package
         shell: pwsh
         run: |
-          $exe = "build\ClinkKeepAlive.exe"
+          $exe = "build\ClickKeepAlive.exe"
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           if ($bytes.Length -lt 1024 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
             throw "Not a valid PE image (MZ header missing or file too small)"
           }
           Copy-Item README.md build\README.md -Force
           $pack = @(
-            'UnifiedMain.cs', 'KeepAliveTray.cs', 'ClinkKeepAlive.cs', 'build_unified.py',
+            'UnifiedMain.cs', 'KeepAliveTray.cs', 'ClickKeepAlive.cs', 'build_unified.py',
             'guest-keepalive.ps1', 'run-hidden.vbs',
             'install-guest-keepalive.ps1', 'uninstall-guest-keepalive.ps1'
           )
           foreach ($f in $pack) { Copy-Item $f build\ -Force }
-          Compress-Archive -Path build\* -DestinationPath build\ctyunclink-v3.0.zip -Force
+          Compress-Archive -Path build\* -DestinationPath build\ctyunclick-v3.0.zip -Force
 
       - name: Create GitHub Release
         shell: pwsh
@@ -65,6 +65,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ github.ref_name }}" `
-            build/ClinkKeepAlive.exe build/ctyunclink-v3.0.zip `
-            --title "ctyunclink ${{ github.ref_name }}" `
+            build/ClickKeepAlive.exe build/ctyunclick-v3.0.zip `
+            --title "ctyunclick ${{ github.ref_name }}" `
             --notes "Auto-built from source by GitHub Actions (.NET Framework 4 csc)."

@@ -13,7 +13,7 @@ if not csc:
     sys.exit(1)
 
 cmd = [
-    csc, "/nologo", "/target:winexe", "/out:ClinkKeepAlive.exe",
+    csc, "/nologo", "/target:winexe", "/out:ClickKeepAlive.exe",
     "/main:UnifiedMain",
     "/reference:System.dll",
     "/reference:System.Windows.Forms.dll",
@@ -22,7 +22,7 @@ cmd = [
     "/reference:System.Core.dll",
     "UnifiedMain.cs",
     "KeepAliveTray.cs",
-    "ClinkKeepAlive.cs",
+    "ClickKeepAlive.cs",
 ]
 
 r = subprocess.run(cmd, capture_output=True, text=True, encoding="gbk", errors="replace")
